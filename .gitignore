@@ -41,3 +41,5 @@ docs/
 
 
 test/
+# Demo bundle (exported from the server; lives on a side branch, not master)
+demo/bundle/
