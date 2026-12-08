@@ -33,11 +33,13 @@ BUNDLE_DIR = Path(os.environ.get("DEMO_BUNDLE", Path(__file__).parent / "bundle"
 POSE_N, HAND_N = 33, 21
 LH_OFFSET, RH_OFFSET = POSE_N, POSE_N + HAND_N
 
+# Upper body only: measured on this gallery, hips are detected in 53% of clips
+# and legs in 4%, and neither carries sign information - so the lower body is
+# dropped here exactly as Fig. 1 of the paper does.
 POSE_EDGES = [
     (11, 12), (11, 13), (13, 15), (12, 14), (14, 16),
     (15, 17), (15, 19), (15, 21), (17, 19),
     (16, 18), (16, 20), (16, 22), (18, 20),
-    (11, 23), (12, 24), (23, 24),
     (0, 1), (1, 2), (2, 3), (3, 7), (0, 4), (4, 5), (5, 6), (6, 8), (9, 10),
 ]
 HAND_EDGES = [
@@ -48,11 +50,39 @@ HAND_EDGES = [
     (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
 ]
 
-CANVAS = 300
+# Paraphrases of real gallery captions - none appears in the dataset verbatim,
+# so they show the model matching meaning rather than surface wording. The rank
+# each one puts its source clip at (measured on this bundle) is noted alongside.
+EXAMPLE_QUERIES = [
+    ("COVID cases", "india recorded more than seventy five thousand new covid cases in a single day"),  # 1
+    ("Police complaint", "the baby's relatives filed a complaint with the police"),                     # 1
+    ("Cricket team", "dhoni kohli and rohit were picked in the cricket team of the decade"),             # 1
+    ("Surgery", "the two of them decided to have gender reassignment surgery"),                          # 1
+    ("Court bail", "he will be brought before the court today for a bail decision"),                     # 2
+    ("Ambani car", "the scorpio car that was found outside mukesh ambani's house"),                      # 2
+    ("China troops", "china deployed thousands of army soldiers to a city"),                             # 3
+    ("State rules", "several indian states imposed strict rules to control rising cases"),               # 4
+]
+
+# 260 px keeps the 48-frame animation smooth while cutting render time by a
+# third (the cards scale it to their own width anyway); frame count is left
+# alone because choppy motion undermines a sign-language demo.
+CANVAS = 260
 BACKGROUND = (24, 28, 36)
 POSE_COLOR = (150, 160, 178)
 LEFT_COLOR = (255, 176, 74)
 RIGHT_COLOR = (92, 200, 255)
+ERROR_COLOR = (220, 90, 90)
+
+# Frames are drawn straight onto palette ("P") images with these indices rather
+# than as RGB that PIL has to quantize per frame: quantization dominated the
+# render cost (~1 s per clip), and four flat colours need no adaptive palette.
+BG_INDEX, POSE_INDEX, LEFT_INDEX, RIGHT_INDEX, ERROR_INDEX = 0, 1, 2, 3, 4
+GIF_PALETTE = [
+    channel
+    for color in (BACKGROUND, POSE_COLOR, LEFT_COLOR, RIGHT_COLOR, ERROR_COLOR)
+    for channel in color
+] + [0] * (768 - 5 * 3)
 
 
 # ── caption grouping (copy of src.retrieval.dataset.normalize_for_grouping, so
@@ -80,7 +110,14 @@ def load_bundle(path_str: str) -> dict:
     pose = F.normalize(pose, dim=-1)
     text = F.normalize(text, dim=-1)
 
-    skeletons = np.load(path / "skeletons.npz")
+    # Display skeletons stay in fp16 (27 MB rather than 55) and are cast one clip
+    # at a time in the renderer - this demo is meant to run on a laptop whose
+    # free RAM can be under a gigabyte. The archive is closed straight away.
+    with np.load(path / "skeletons.npz") as skeletons:
+        skeleton_xy = skeletons["xy"]
+        skeleton_valid = skeletons["valid"].astype(bool)
+        frames_real = skeletons["frames_real"]
+
     caption_index: dict[str, int] = {}
     for i, item in enumerate(gallery):
         caption_index.setdefault(normalize_caption(item["caption"]), i)
@@ -90,9 +127,9 @@ def load_bundle(path_str: str) -> dict:
         "gallery": gallery,
         "pose": pose,
         "text": text,
-        "xy": skeletons["xy"].astype(np.float32),
-        "valid": skeletons["valid"].astype(bool),
-        "frames_real": skeletons["frames_real"],
+        "xy": skeleton_xy,
+        "valid": skeleton_valid,
+        "frames_real": frames_real,
         "caption_index": caption_index,
     }
 
@@ -185,13 +222,14 @@ def skeleton_gif(bundle_path: str, index: int) -> str:
     the normalization bailed out because no shoulders were detected.
     """
     bundle = load_bundle(bundle_path)
-    xy = bundle["xy"][index]
+    xy = bundle["xy"][index].astype(np.float32)
     valid = bundle["valid"][index]
 
     points = xy[valid]
     if points.size == 0:
-        image = Image.new("RGB", (CANVAS, CANVAS), BACKGROUND)
-        ImageDraw.Draw(image).text((12, 12), "no keypoints detected", fill=(220, 90, 90))
+        image = Image.new("P", (CANVAS, CANVAS), BG_INDEX)
+        image.putpalette(GIF_PALETTE)
+        ImageDraw.Draw(image).text((12, 12), "no keypoints detected", fill=ERROR_INDEX)
         buffer = io.BytesIO()
         image.save(buffer, format="GIF")
         return base64.b64encode(buffer.getvalue()).decode()
@@ -204,7 +242,8 @@ def skeleton_gif(bundle_path: str, index: int) -> str:
 
     frames: list[Image.Image] = []
     for t in range(xy.shape[0]):
-        image = Image.new("RGB", (CANVAS, CANVAS), BACKGROUND)
+        image = Image.new("P", (CANVAS, CANVAS), BG_INDEX)
+        image.putpalette(GIF_PALETTE)
         draw = ImageDraw.Draw(image)
         pixels = _frame_to_pixels(xy[t], center, scale)
         on = valid[t]
@@ -219,27 +258,27 @@ def skeleton_gif(bundle_path: str, index: int) -> str:
         # float detached from the torso: synthesize both from what it does give.
         if on[11] and on[12] and on[0]:
             neck = (pixels[11] + pixels[12]) / 2.0
-            draw.line([tuple(neck), tuple(pixels[0])], fill=POSE_COLOR, width=3)
+            draw.line([tuple(neck), tuple(pixels[0])], fill=POSE_INDEX, width=3)
         if on[7] and on[8]:
             head = (pixels[7] + pixels[8]) / 2.0
             radius = float(np.linalg.norm(pixels[7] - pixels[8])) * 0.62
             draw.ellipse(
                 [head[0] - radius, head[1] - radius * 1.2, head[0] + radius, head[1] + radius * 1.2],
-                outline=POSE_COLOR,
+                outline=POSE_INDEX,
                 width=3,
             )
 
-        stroke(POSE_EDGES, 0, POSE_COLOR, 3)
-        stroke(HAND_EDGES, LH_OFFSET, LEFT_COLOR, 2)
-        stroke(HAND_EDGES, RH_OFFSET, RIGHT_COLOR, 2)
+        stroke(POSE_EDGES, 0, POSE_INDEX, 3)
+        stroke(HAND_EDGES, LH_OFFSET, LEFT_INDEX, 2)
+        stroke(HAND_EDGES, RH_OFFSET, RIGHT_INDEX, 2)
 
         for i in range(LH_OFFSET, xy.shape[1]):
             if on[i]:
                 x, y = pixels[i]
-                color = LEFT_COLOR if i < RH_OFFSET else RIGHT_COLOR
+                color = LEFT_INDEX if i < RH_OFFSET else RIGHT_INDEX
                 draw.ellipse([x - 2, y - 2, x + 2, y + 2], fill=color)
 
-        frames.append(image.quantize(colors=64))
+        frames.append(image)
 
     real = int(bundle["frames_real"][index])
     duration = int(np.clip(1000.0 * (real / 25.0) / max(len(frames), 1), 45, 130))
@@ -251,7 +290,6 @@ def skeleton_gif(bundle_path: str, index: int) -> str:
         append_images=frames[1:],
         duration=duration,
         loop=0,
-        optimize=True,
     )
     return base64.b64encode(buffer.getvalue()).decode()
 
@@ -339,9 +377,24 @@ def main() -> None:
             index = int(np.random.randint(len(bundle["gallery"])))
             st.session_state["query"] = bundle["gallery"][index]["caption"]
 
+        def set_query(text: str) -> None:
+            st.session_state["query"] = text
+
         columns = st.columns([5, 1])
         query = columns[0].text_input("English query", key="query")
         columns[1].button("Random caption", on_click=pick_random_caption, use_container_width=True)
+
+        st.caption(
+            "Examples below are paraphrases — none appears in the dataset verbatim. "
+            "The gallery is Indian news and educational material, so everyday sentences "
+            "(\"a man is cooking rice\") have no close match in it."
+        )
+        example_columns = st.columns(4)
+        for position, (label, text) in enumerate(EXAMPLE_QUERIES):
+            example_columns[position % 4].button(
+                label, key=f"example_{position}", use_container_width=True,
+                on_click=set_query, args=(text,),
+            )
 
         if query.strip():
             with st.spinner("Encoding query..."):

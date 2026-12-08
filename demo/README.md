@@ -87,6 +87,23 @@ a fixed query bank and then applies to any new query. `Plain cosine` in the
 sidebar turns the correction off so the difference is visible. The Results tab
 reports all three on the shipped gallery so the gap is measured, not asserted.
 
+## Measured on the shipped bundle (`abl_minilm_text`, 2,000 clips)
+
+| Direction | cosine | inverted softmax (app default) | Sinkhorn |
+|---|---|---|---|
+| Text -> Video R@10 | 0.738 | **0.748** | 0.745 |
+| Video -> Text R@10 | 0.733 | **0.751** | 0.750 |
+
+The inductive hubness correction the app can actually apply to a live query
+matches the transductive Sinkhorn here - switching to the live-capable form
+costs nothing. Against the paper (pool 2,000, single model, Sinkhorn) V2T R@1 is
+0.470 here vs 0.471 reported; R@10 is 0.750 vs 0.741, the gap being the caption
+de-duplication, which removes near-duplicate distractors.
+
+A laptop check: the text encoder reproduces the server's stored embedding for a
+gallery caption to `cos = 1.00000`, peak RSS is ~580 MB, and a query takes about
+2.4 s (dominated by rendering six skeleton animations; repeats are cached).
+
 ## Caveats worth stating out loud
 
 - The gallery is **2,000 clips**, the standard pool size in How2Sign-style
@@ -97,3 +114,11 @@ reports all three on the shipped gallery so the gap is measured, not asserted.
   Re-export with `--keep-duplicate-captions` to see the raw behaviour.
 - Scores come from `checkpoint_ema.pt` of a single seed. The paper's headline
   also reports a 3-seed ensemble (+0.053 R@10), which the demo does not ship.
+- The gallery is **Indian news and educational material**. Everyday sentences
+  ("a man is cooking rice in the kitchen") have no close match in it and return
+  arbitrary-looking clips. The example buttons are paraphrases of real captions,
+  so they show meaning-matching without pretending the domain is wider than it is.
+- There is deliberately **no confidence indicator**. Top-1 cosine does not
+  separate in-domain from out-of-domain queries on this bundle: in-domain p5 is
+  0.296 while out-of-domain tops out at 0.323, so a 0.35 threshold would flag
+  every out-of-domain query but also 45% of genuine ones.
