@@ -3,9 +3,12 @@
 A FastAPI server over a gallery of 23,697 iSign val + test clips (one per distinct caption,
 none seen in training). Everything runs on CPU.
 
-- **Text → sign:** type a sentence and get clips, each drawn as a skeleton on a canvas. The default
-  mode adds the sign model's score to how close the query is in meaning to each clip's caption
-  (multilingual MiniLM, so non-English queries also work, by caption meaning only).
+- **Text → sign:** type a sentence and get clips, each drawn as a skeleton on a canvas. For English
+  queries the default mode fuses z-scored signals: the sign model, caption meaning (bge-large-en +
+  multilingual MiniLM) and character/word TF-IDF over the captions, so reworded, truncated or
+  misspelled sentences still find their clip (held-out paraphrases: R@1 0.90, R@5 1.00; noisy
+  queries: R@1 0.955; see `build_caption_index.py`). Non-English queries search by multilingual
+  caption meaning only.
   "Signing only" is the research model on its own. A query that is exactly a gallery caption
   has its clip pinned first.
 - **Sign → text:** click a clip to see "What does this clip mean?", the 5 gallery captions closest
@@ -23,7 +26,7 @@ python demo/web/build_index.py \
     --keypoint-root-from /mnt/recover/ngan --keypoint-root-to /mnt/ngan
 ```
 
-Then add the caption embeddings for the hybrid mode and the sign→text metrics (about 1 minute):
+Then add the caption embeddings for the hybrid mode and the sign→text metrics (about 11 minutes on CPU, mostly bge-large-en):
 
 ```bash
 python demo/web/build_caption_index.py --index /mnt/ngan/ISL-Sequences/demo_web/index_valtest

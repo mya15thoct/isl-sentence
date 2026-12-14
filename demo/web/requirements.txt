@@ -4,3 +4,4 @@ torch>=2.0
 numpy>=1.24
 transformers>=4.38
 safetensors>=0.4
+scikit-learn>=1.3

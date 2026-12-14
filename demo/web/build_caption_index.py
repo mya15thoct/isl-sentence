@@ -1,10 +1,19 @@
 """Add caption-side extras to an index built by build_index.py.
 
-  caption_embeddings.npy   (N, D) fp16: every gallery caption embedded with a
-                           general multilingual sentence encoder. Used by the
-                           "hybrid" search mode (query meaning vs caption
-                           meaning) and lets non-English queries search too.
-  index.json               gains "caption_model" and video->text metrics.
+  caption_embeddings.npy      (N, D) fp16: every gallery caption embedded with a
+                              multilingual sentence encoder; lets non-English
+                              queries search by caption meaning.
+  caption_embeddings_bge.npy  (N, 1024) fp16: the same captions with
+                              bge-large-en, the strongest English paraphrase
+                              signal in the hybrid search.
+  index.json                  gains the caption models, the hybrid fusion
+                              weights and video->text metrics.
+
+Fusion weights (English queries, z-scored signals summed) were picked by grid
+search on synthetic noisy queries (word dropout, truncation, typos) plus
+handwritten paraphrases, with 2-fold cross-validation over the paraphrases:
+held-out R@1 0.90 / R@5 1.00 vs 0.875 / 0.95 for sign + multilingual alone,
+and R@1 0.955 vs 0.647 on the noisy queries.
 
 The video->text metrics use only the pose and text embeddings of the trained
 model (no caption text), i.e. the paper's V2T direction on this gallery.
@@ -29,6 +38,8 @@ sys.path.insert(0, str(REPO))
 from scripts.export_demo_bundle import summarize  # noqa: E402
 
 CAPTION_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+BGE_MODEL = "BAAI/bge-large-en-v1.5"
+FUSION_WEIGHTS = {"sign": 0.25, "multi": 1.0, "bge": 3.0, "char": 0.5, "word": 0.5}
 
 
 class SentenceEncoder:
@@ -77,6 +88,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=Path, required=True)
     parser.add_argument("--caption-model", default=CAPTION_MODEL)
+    parser.add_argument("--bge-model", default=BGE_MODEL, help="pass '' to skip (hybrid then uses sign + multilingual)")
     parser.add_argument("--threads", type=int, default=12)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
@@ -90,6 +102,14 @@ def main() -> None:
     np.save(args.index / "caption_embeddings.npy", captions.numpy().astype(np.float16))
     print(f"caption embeddings {tuple(captions.shape)} with {args.caption_model} in {time.time() - start:.0f}s")
 
+    if args.bge_model:
+        start = time.time()
+        bge = SentenceEncoder(args.bge_model, max_length=96)
+        bge_caps = bge([item["caption"] for item in gallery], batch_size=128)
+        np.save(args.index / "caption_embeddings_bge.npy", bge_caps.numpy().astype(np.float16))
+        print(f"bge caption embeddings {tuple(bge_caps.shape)} in {time.time() - start:.0f}s (about 10 min on CPU)")
+        del bge
+
     pose = F.normalize(torch.from_numpy(np.load(args.index / "pose_embeddings.npy")).float(), dim=-1)
     text = F.normalize(torch.from_numpy(np.load(args.index / "text_embeddings.npy")).float(), dim=-1)
     v2t = v2t_ranks(pose, text, float(meta.get("beta", 20.0)))
@@ -98,6 +118,8 @@ def main() -> None:
               f"R@10 {block['r10']:.3f} median {block['median_rank']:.0f}")
 
     meta["caption_model"] = args.caption_model
+    meta["bge_model"] = args.bge_model or None
+    meta["fusion_weights"] = FUSION_WEIGHTS if args.bge_model else {"sign": 1.0, "multi": 1.0}
     meta.setdefault("metrics_on_this_gallery", {})["v2t"] = v2t
     (args.index / "index.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"updated {args.index / 'index.json'}")

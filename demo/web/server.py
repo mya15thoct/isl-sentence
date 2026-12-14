@@ -128,6 +128,26 @@ class SearchIndex:
             self.caption_encoder = SentenceEncoder(self.meta["caption_model"])
             self.caption_lock = threading.Lock()
 
+        # English hybrid extras: bge-large-en caption meaning + char/word TF-IDF
+        # (robust to typos, missing words and truncated sentences). Weights are
+        # in index.json, chosen as described in build_caption_index.py.
+        self.weights = self.meta.get("fusion_weights", {"sign": 1.0, "multi": 1.0})
+        self.bge = None
+        if self.captions is not None and (path / "caption_embeddings_bge.npy").is_file():
+            from sklearn.feature_extraction.text import TfidfVectorizer
+
+            self.bge_captions = F.normalize(
+                torch.from_numpy(np.load(path / "caption_embeddings_bge.npy")).float(), dim=-1)
+            self.bge = SentenceEncoder(self.meta.get("bge_model") or "BAAI/bge-large-en-v1.5", max_length=96)
+            captions = [item["caption"].lower() for item in self.gallery]
+            self.char_vec = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True)
+            self.char_caps = self.char_vec.fit_transform(captions).T.tocsr()
+            self.word_vec = TfidfVectorizer(analyzer="word", ngram_range=(1, 2), sublinear_tf=True,
+                                            token_pattern=r"[a-z0-9']+")
+            self.word_caps = self.word_vec.fit_transform(captions).T.tocsr()
+        else:
+            self.weights = {"sign": 1.0, "multi": 1.0}
+
     def _log_norm(self, bank: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
         log_norm = torch.full((candidates.shape[0],), -float("inf"))
         for start in range(0, bank.shape[0], 2048):
@@ -161,8 +181,19 @@ class SearchIndex:
         if mode == "hybrid" and self.captions is not None:
             with self.caption_lock:
                 meaning = (self.caption_encoder([query]) @ self.captions.T).squeeze(0)
-            score = zscore(sign) + zscore(meaning) if english else meaning
-            used = "hybrid" if english else "caption"
+            if english:
+                parts = {"sign": sign, "multi": meaning}
+                if self.bge is not None:
+                    with self.caption_lock:
+                        parts["bge"] = (self.bge([query]) @ self.bge_captions.T).squeeze(0)
+                    lowered = [query.lower()]
+                    parts["char"] = torch.from_numpy((self.char_vec.transform(lowered) @ self.char_caps).toarray()[0]).float()
+                    parts["word"] = torch.from_numpy((self.word_vec.transform(lowered) @ self.word_caps).toarray()[0]).float()
+                score = sum(self.weights.get(name, 0.0) * zscore(value) for name, value in parts.items())
+                used = "hybrid"
+            else:
+                score = meaning
+                used = "caption"
         else:
             score = sign
         order = torch.argsort(score, descending=True)
