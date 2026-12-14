@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISL Sign Retrieval — text to sign video</title>
+<style>
+  :root {
+    --bg: #12151c; --panel: #1a1f29; --panel-2: #212735; --line: #2c3444;
+    --text: #e6e9ef; --muted: #8d97a8; --accent: #5cc8ff; --good: #2bb673; --warn: #e0a43a;
+    --pose: #96a0b2; --left: #ffb04a; --right: #5cc8ff; --canvas: #181c24;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 24px; max-width: 760px; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; }
+  #q { flex: 1 1 420px; min-width: 0; padding: 12px 14px; font-size: 16px; color: var(--text);
+       background: var(--panel); border: 1px solid var(--line); border-radius: 10px; outline: none; }
+  #q:focus { border-color: var(--accent); }
+  button, select { font: inherit; color: var(--text); background: var(--panel-2);
+       border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; cursor: pointer; }
+  button:hover, select:hover { border-color: #46526a; }
+  button.primary { background: var(--accent); color: #0b1520; border-color: var(--accent); font-weight: 600; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  .label { color: var(--muted); font-size: 13px; }
+  .chip { padding: 5px 11px; border-radius: 999px; font-size: 13px; }
+  .opts { display: flex; gap: 8px; align-items: center; margin-left: auto; }
+  .opts select { padding: 6px 10px; font-size: 13px; }
+  #status { margin: 22px 0 12px; min-height: 24px; color: var(--muted); }
+  #status .good { color: var(--good); font-weight: 600; }
+  #status .warn { color: var(--warn); font-weight: 600; }
+  #status .err { color: #e06a6a; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; }
+  .card.truth { border: 2px solid var(--good); }
+  .meta { display: flex; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+  .meta .rank { color: var(--text); font-weight: 700; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: var(--panel-2); border: 1px solid var(--line); }
+  .badge.truth { background: var(--good); color: #fff; border-color: var(--good); }
+  canvas { width: 100%; aspect-ratio: 1; display: block; border-radius: 8px; background: var(--canvas); cursor: pointer; }
+  .cap { margin-top: 8px; font-size: 14px; line-height: 1.4; }
+  .uid { margin-top: 3px; font: 11px ui-monospace, Menlo, monospace; color: var(--muted); opacity: .7; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  details { margin-top: 40px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; }
+  summary { cursor: pointer; font-weight: 600; }
+  table { border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+  th, td { text-align: right; padding: 4px 12px; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  .about p { color: var(--muted); max-width: 820px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Indian Sign Language — sentence retrieval</h1>
+  <p class="sub">Type an English sentence. The model finds the sign-language clips whose pose sequence lands
+    closest to it in a shared embedding space. Clips are drawn from the body and hand keypoints the model reads;
+    no video is shown. Click a clip to pause it.</p>
+
+  <form id="form" autocomplete="off">
+    <input id="q" maxlength="300" placeholder="e.g. the government announced a new vaccination drive" aria-label="English query">
+    <button class="primary" type="submit">Search</button>
+    <button type="button" id="random" title="Use a real caption from the gallery">Random caption</button>
+  </form>
+
+  <div class="row">
+    <span class="label">Try:</span>
+    <span id="examples" class="row" style="margin:0"></span>
+    <span class="opts">
+      <label class="label" for="method">Ranking</label>
+      <select id="method">
+        <option value="hubness">Hubness-corrected</option>
+        <option value="cosine">Plain cosine</option>
+      </select>
+      <label class="label" for="k">Results</label>
+      <select id="k"><option>6</option><option selected>12</option><option>24</option></select>
+    </span>
+  </div>
+
+  <div id="status"></div>
+  <div id="grid" class="grid"></div>
+  <div class="legend" id="legend" hidden>
+    <span><i style="background:var(--pose)"></i>body</span>
+    <span><i style="background:var(--left)"></i>left hand</span>
+    <span><i style="background:var(--right)"></i>right hand</span>
+  </div>
+
+  <details class="about">
+    <summary>About this demo</summary>
+    <div id="about"></div>
+  </details>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const POSE_N = 33, LH = 33, RH = 54;
+const POSE_EDGES = [[11,12],[11,13],[13,15],[12,14],[14,16],[15,17],[15,19],[15,21],[17,19],
+  [16,18],[16,20],[16,22],[18,20],[0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[9,10]];
+const HAND_EDGES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const css = getComputedStyle(document.documentElement);
+const COLOR = { pose: css.getPropertyValue("--pose").trim(), left: css.getPropertyValue("--left").trim(),
+                right: css.getPropertyValue("--right").trim(), bg: css.getPropertyValue("--canvas").trim() };
+
+let info = null;
+let players = [];
+let searchToken = 0;
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// ── skeleton player ─────────────────────────────────────────────────────────
+class Player {
+  constructor(canvas, clipId) {
+    this.canvas = canvas; this.clipId = clipId; this.data = null;
+    this.paused = false; this.frame = -1; this.t0 = performance.now(); this.pausedAt = 0;
+    canvas.addEventListener("click", () => this.toggle());
+    this.resize();
+  }
+  resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const size = Math.round(this.canvas.clientWidth * dpr) || 260;
+    if (this.canvas.width !== size) { this.canvas.width = size; this.canvas.height = size; this.frame = -1; }
+  }
+  async load() {
+    try {
+      const res = await fetch(`/api/skeleton/${this.clipId}`);
+      if (!res.ok) throw new Error(res.status);
+      this.data = await res.json();
+    } catch (e) { this.data = { frames: 0, error: true }; }
+    this.frame = -1;
+  }
+  toggle() {
+    if (this.paused) { this.t0 += performance.now() - this.pausedAt; } else { this.pausedAt = performance.now(); }
+    this.paused = !this.paused;
+  }
+  tick(now) {
+    const ctx = this.canvas.getContext("2d");
+    const W = this.canvas.width;
+    if (!this.data || !this.data.frames) {
+      const msg = !this.data ? "loading…" : this.data.error ? "could not load clip" : "no keypoints detected";
+      if (this.frame === msg) return;
+      this.frame = msg;
+      ctx.fillStyle = COLOR.bg; ctx.fillRect(0, 0, W, W);
+      ctx.fillStyle = "#8d97a8"; ctx.font = `${Math.round(W / 20)}px system-ui`;
+      ctx.fillText(msg, W * 0.06, W * 0.1);
+      return;
+    }
+    const t = this.paused ? this.pausedAt : now;
+    const f = Math.floor((t - this.t0) / this.data.ms_per_frame) % this.data.frames;
+    if (f === this.frame) return;
+    this.frame = f;
+    this.draw(ctx, W, f);
+  }
+  draw(ctx, W, f) {
+    const J = this.data.joints, base = f * J * 2, xy = this.data.xy;
+    const pad = W * 0.04, S = W - 2 * pad;
+    const X = (j) => pad + xy[base + 2 * j] / 1000 * S;
+    const Y = (j) => pad + xy[base + 2 * j + 1] / 1000 * S;
+    const on = (j) => xy[base + 2 * j] >= 0;
+    ctx.fillStyle = COLOR.bg; ctx.fillRect(0, 0, W, W);
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    const lw = W / 110;
+
+    ctx.strokeStyle = COLOR.pose; ctx.lineWidth = lw * 1.5;
+    ctx.beginPath();
+    // MediaPipe has no neck or head outline: synthesize both, as demo/app.py does.
+    if (on(11) && on(12) && on(0)) {
+      ctx.moveTo((X(11) + X(12)) / 2, (Y(11) + Y(12)) / 2); ctx.lineTo(X(0), Y(0));
+    }
+    for (const [a, b] of POSE_EDGES) if (on(a) && on(b)) { ctx.moveTo(X(a), Y(a)); ctx.lineTo(X(b), Y(b)); }
+    ctx.stroke();
+    if (on(7) && on(8)) {
+      const cx = (X(7) + X(8)) / 2, cy = (Y(7) + Y(8)) / 2;
+      const r = Math.hypot(X(7) - X(8), Y(7) - Y(8)) * 0.62;
+      ctx.beginPath(); ctx.ellipse(cx, cy, r, r * 1.2, 0, 0, 2 * Math.PI); ctx.stroke();
+    }
+    for (const [offset, color] of [[LH, COLOR.left], [RH, COLOR.right]]) {
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = lw;
+      ctx.beginPath();
+      for (const [a, b] of HAND_EDGES) {
+        const i = offset + a, j = offset + b;
+        if (on(i) && on(j)) { ctx.moveTo(X(i), Y(i)); ctx.lineTo(X(j), Y(j)); }
+      }
+      ctx.stroke();
+      for (let k = 0; k < 21; k++) {
+        const i = offset + k;
+        if (on(i)) { ctx.beginPath(); ctx.arc(X(i), Y(i), lw * 0.9, 0, 2 * Math.PI); ctx.fill(); }
+      }
+    }
+  }
+}
+
+function loop(now) {
+  for (const p of players) p.tick(now);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+window.addEventListener("resize", () => players.forEach((p) => p.resize()));
+
+// Fetch a clip's skeleton only once its card scrolls into view.
+const observer = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (entry.isIntersecting) { observer.unobserve(entry.target); entry.target._player.load(); }
+  }
+}, { rootMargin: "200px" });
+
+// ── search ──────────────────────────────────────────────────────────────────
+function setStatus(parts) {
+  const status = $("status");
+  status.replaceChildren();
+  for (const [text, cls] of parts) status.append(cls ? el("span", cls, text) : document.createTextNode(text));
+}
+
+async function runSearch(query) {
+  query = query.trim();
+  if (!query) return;
+  const token = ++searchToken;
+  const params = new URLSearchParams({ q: query, k: $("k").value, method: $("method").value });
+  history.replaceState(null, "", "?" + new URLSearchParams({ q: query }));
+  setStatus([["Searching…"]]);
+  let data;
+  try {
+    const res = await fetch("/api/search?" + params);
+    data = await res.json();
+    if (!res.ok) throw new Error(data.detail && data.detail.length ? (typeof data.detail === "string" ? data.detail : "Invalid query.") : res.statusText);
+  } catch (e) {
+    if (token === searchToken) setStatus([[`Search failed: ${e.message}`, "err"]]);
+    return;
+  }
+  if (token !== searchToken) return;
+
+  const n = info ? info.gallery_size.toLocaleString() : "?";
+  if (data.truth_rank) {
+    setStatus([["This query is a gallery caption — its own clip ranks "],
+               [`#${data.truth_rank}`, data.truth_rank <= 10 ? "good" : "warn"], [` of ${n}. (${data.ms} ms)`]]);
+  } else {
+    setStatus([[`Nearest clips by meaning among ${n}. The query is not a caption in the gallery. (${data.ms} ms)`]]);
+  }
+
+  players = [];
+  const grid = $("grid");
+  grid.replaceChildren();
+  data.results.forEach((r, i) => {
+    const card = el("div", "card" + (r.is_truth ? " truth" : ""));
+    const meta = el("div", "meta");
+    meta.append(el("span", "rank", `#${i + 1}`), el("span", "", `cos ${r.cosine.toFixed(3)}`),
+                el("span", "", `${r.frames} frames`), el("span", "badge", r.split));
+    if (r.is_truth) meta.append(el("span", "badge truth", "exact caption"));
+    const canvas = el("canvas");
+    canvas.setAttribute("aria-label", `Skeleton animation for: ${r.caption}`);
+    card.append(meta, canvas, el("div", "cap", r.caption), el("div", "uid", r.uid));
+    grid.append(card);
+    const player = new Player(canvas, r.id);
+    canvas._player = player;
+    players.push(player);
+    observer.observe(canvas);
+  });
+  $("legend").hidden = data.results.length === 0;
+}
+
+$("form").addEventListener("submit", (e) => { e.preventDefault(); runSearch($("q").value); });
+$("method").addEventListener("change", () => runSearch($("q").value));
+$("k").addEventListener("change", () => runSearch($("q").value));
+$("random").addEventListener("click", async () => {
+  const res = await fetch("/api/random");
+  const data = await res.json();
+  $("q").value = data.caption;
+  runSearch(data.caption);
+});
+
+// ── info / about ────────────────────────────────────────────────────────────
+function metricsTable(block) {
+  const table = el("table");
+  const head = el("tr");
+  for (const h of ["Ranking", "R@1", "R@5", "R@10", "Median rank"]) head.append(el("th", "", h));
+  table.append(head);
+  const names = { cosine: "Plain cosine", inverted_softmax: "Hubness-corrected" };
+  for (const [name, s] of Object.entries(block)) {
+    const tr = el("tr");
+    tr.append(el("td", "", names[name] || name), el("td", "", s.r1.toFixed(3)), el("td", "", s.r5.toFixed(3)),
+              el("td", "", s.r10.toFixed(3)), el("td", "", String(s.median_rank)));
+    table.append(tr);
+  }
+  return table;
+}
+
+async function init() {
+  const res = await fetch("/api/info");
+  info = await res.json();
+  const ex = $("examples");
+  for (const e of info.examples) {
+    const b = el("button", "chip", e.label);
+    b.type = "button";
+    b.title = e.query;
+    b.addEventListener("click", () => { $("q").value = e.query; runSearch(e.query); });
+    ex.append(b);
+  }
+  const splits = Object.entries(info.splits).map(([s, c]) => `${c.toLocaleString()} ${s}`).join(" + ");
+  const about = $("about");
+  about.append(
+    el("p", "", `Gallery: ${info.gallery_size.toLocaleString()} clips from the iSign val and test splits (${splits}), ` +
+       `one clip per distinct caption. None of them was seen in training.`),
+    el("p", "", `Model: hand-aware pose encoder + ${info.text_model} text encoder (checkpoint ${info.checkpoint}). ` +
+       `A typed sentence is embedded live on CPU; clip embeddings are precomputed.`),
+    el("p", "", "Hubness-corrected ranking is the inductive one-step form (inverted softmax) of the Sinkhorn " +
+       "re-ranker used in the paper: each clip's score is normalized by how strongly it matches the gallery's own captions, " +
+       "so clips that match everything stop crowding the top."),
+    el("p", "", "Text → video recall, each gallery caption used as a query against all clips:"));
+  if (info.metrics.t2v) about.append(metricsTable(info.metrics.t2v));
+  about.append(el("p", "", "The gallery is Indian news and educational content, so everyday sentences " +
+       "(\"a man is cooking rice\") often have no close match."));
+
+  const q = new URLSearchParams(location.search).get("q");
+  const first = q || (info.examples[0] && info.examples[0].query);
+  if (first) { $("q").value = first; runSearch(first); }
+}
+init();
+</script>
+</body>
+</html>

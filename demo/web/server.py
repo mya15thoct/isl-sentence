@@ -1,0 +1,324 @@
+"""Public web demo: English text -> Indian Sign Language clip retrieval.
+
+Serves a single page (static/index.html) plus a small JSON API over an index
+built by demo/web/build_index.py. Runs on CPU only.
+
+  demo/web/.venv/bin/python demo/web/server.py \
+      --index /mnt/ngan/ISL-Sequences/demo_web/index_valtest --port 8000
+
+Binds 127.0.0.1 by default: expose it through a tunnel, not a public port.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import sys
+import threading
+import time
+from collections import defaultdict, deque
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from scripts.export_demo_bundle import skeleton_from_keypoints  # noqa: E402
+
+MAX_QUERY_CHARS = 300
+MAX_K = 24
+SEARCH_PER_MIN = 60
+SKELETON_PER_MIN = 900
+
+# Paraphrases of real gallery captions (none appears verbatim in the dataset),
+# carried over from demo/app.py, each pinned to the clip it paraphrases. At
+# startup the rank of that clip is measured on the loaded gallery and only the
+# examples whose source clip lands in the top 10 are offered on the page.
+EXAMPLE_QUERIES = [
+    ("COVID cases", "india recorded more than seventy five thousand new covid cases in a single day", "vXe3AqSrmSc--0"),
+    ("Police complaint", "the baby's relatives filed a complaint with the police", "ZkWBffUW1-E--29"),
+    ("Cricket team", "dhoni kohli and rohit were picked in the cricket team of the decade", "4Wsm_yB-Hlg--19"),
+    ("Surgery", "the two of them decided to have gender reassignment surgery", "ogVGoJuwZP4--7"),
+    ("Court bail", "he will be brought before the court today for a bail decision", "8vJ4u8m8lnQ--17"),
+    ("Ambani car", "the scorpio car that was found outside mukesh ambani's house", "In-Tl-A04VM--0"),
+    ("China troops", "china deployed thousands of army soldiers to a city", "ih45Pq0nQHg--12"),
+    ("State rules", "several indian states imposed strict rules to control rising cases", "p7h6WgM5vMs--17"),
+]
+
+
+def normalize_caption(text: str) -> str:
+    text = re.sub(r"[^a-z0-9' ]+", " ", text.lower().strip())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# ── index ────────────────────────────────────────────────────────────────────
+
+
+class SearchIndex:
+    def __init__(self, path: Path) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        self.meta = json.loads((path / "index.json").read_text(encoding="utf-8"))
+        self.gallery = json.loads((path / "gallery.json").read_text(encoding="utf-8"))
+        self.pose = F.normalize(torch.from_numpy(np.load(path / "pose_embeddings.npy")).float(), dim=-1)
+        text_bank = F.normalize(torch.from_numpy(np.load(path / "text_embeddings.npy")).float(), dim=-1)
+        self.beta = float(self.meta.get("beta", 20.0))
+
+        # Inverted-softmax column normalizer over the gallery captions (the
+        # inductive one-step form of the paper's Sinkhorn re-ranker).
+        log_norm = torch.full((self.pose.shape[0],), -float("inf"))
+        for start in range(0, text_bank.shape[0], 2048):
+            chunk = text_bank[start:start + 2048] @ self.pose.T * self.beta
+            log_norm = torch.logaddexp(log_norm, torch.logsumexp(chunk, dim=0))
+        self.log_norm = log_norm
+
+        self.caption_index: dict[str, int] = {}
+        for i, item in enumerate(self.gallery):
+            self.caption_index.setdefault(normalize_caption(item["caption"]), i)
+
+        # Same loading as demo/app.py:load_text_encoder (no streamlit dependency).
+        head = torch.load(path / "text_head.pt", map_location="cpu", weights_only=False)
+        self.head = head
+        self.tokenizer = AutoTokenizer.from_pretrained(path / "text_encoder", local_files_only=True)
+        self.encoder = AutoModel.from_pretrained(path / "text_encoder", local_files_only=True).float().eval()
+        self.projection = None
+        if head.get("projection") is not None:
+            self.projection = torch.nn.Linear(head["hidden_size"], head["output_dim"])
+            self.projection.load_state_dict({k: v.float() for k, v in head["projection"].items()})
+            self.projection.eval()
+        self.lock = threading.Lock()  # HF fast tokenizers are not safe to share across threads
+
+    @torch.no_grad()
+    def embed(self, query: str) -> torch.Tensor:
+        with self.lock:
+            batch = self.tokenizer([query], padding=True, truncation=True,
+                                   max_length=self.head["max_length"], return_tensors="pt")
+            out = self.encoder(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
+        if self.head["pooling"] == "cls":
+            pooled = out.last_hidden_state[:, 0]
+        else:
+            mask = batch["attention_mask"].unsqueeze(-1).float()
+            pooled = (out.last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1e-9)
+        if self.projection is not None:
+            pooled = self.projection(pooled)
+        return F.normalize(pooled, dim=-1)
+
+    def search(self, query: str, k: int, method: str) -> dict:
+        embedding = self.embed(query)
+        cosine = (embedding @ self.pose.T).squeeze(0)
+        score = cosine if method == "cosine" else cosine * self.beta - self.log_norm
+        order = torch.argsort(score, descending=True)
+        truth = self.caption_index.get(normalize_caption(query))
+        truth_rank = int((order == truth).nonzero()[0, 0]) + 1 if truth is not None else None
+        top = order[:k].tolist()
+        return {
+            "results": [
+                {
+                    "id": i,
+                    "uid": self.gallery[i]["uid"],
+                    "caption": self.gallery[i]["caption"],
+                    "split": self.gallery[i]["split"],
+                    "frames": self.gallery[i]["num_frames"],
+                    "cosine": round(float(cosine[i]), 4),
+                    "is_truth": i == truth,
+                }
+                for i in top
+            ],
+            "truth_rank": truth_rank,
+        }
+
+
+@lru_cache(maxsize=4096)
+def skeleton(index_path: str, clip_id: int) -> dict:
+    """Display skeleton for one clip, read from its original keypoint file.
+
+    Pose + both hands, fitted to a unit box with one uniform scale (same
+    percentile fit as demo/app.py:skeleton_gif). Coordinates are sent as
+    integers 0..1000; -1 marks a joint that was not detected in that frame.
+    """
+    item = INDEX.gallery[clip_id]
+    keypoints = np.nan_to_num(np.asarray(np.load(item["keypoint_path"], mmap_mode="r"), dtype=np.float32))
+    total = int(keypoints.shape[0])
+    # ~8 fps of the 25 fps source, at least 48 frames (or every frame of a short clip), at most 120
+    num_frames = max(1, int(np.clip(round(total / 3), min(total, 48), 120)))
+    xy, valid, total = skeleton_from_keypoints(keypoints, num_frames)
+    xy = xy.astype(np.float32)
+    valid = valid.astype(bool)
+
+    points = xy[valid]
+    if points.size == 0:
+        return {"frames": 0, "joints": int(xy.shape[1]), "ms_per_frame": 100, "xy": []}
+    low = np.percentile(points, 2, axis=0)
+    high = np.percentile(points, 98, axis=0)
+    center = (low + high) / 2.0
+    span = max(float(np.max(high - low)) * 1.3, 1e-3)
+    unit = np.clip((xy - center) / span + 0.5, 0.0, 1.0)
+    coords = np.rint(unit * 1000).astype(np.int32)
+    coords[~valid] = -1
+    ms = int(np.clip(1000.0 * (total / 25.0) / num_frames, 40, 160))
+    return {"frames": num_frames, "joints": int(xy.shape[1]), "ms_per_frame": ms,
+            "xy": coords.reshape(-1).tolist()}
+
+
+# ── rate limiting ────────────────────────────────────────────────────────────
+
+
+class RateLimiter:
+    def __init__(self, per_minute: int) -> None:
+        self.per_minute = per_minute
+        self.hits: dict[str, deque] = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            hits = self.hits[key]
+            while hits and now - hits[0] > 60:
+                hits.popleft()
+            if len(hits) >= self.per_minute:
+                return False
+            hits.append(now)
+            if len(self.hits) > 10000:  # forget idle clients
+                for stale in [k for k, v in self.hits.items() if not v or now - v[-1] > 60]:
+                    del self.hits[stale]
+            return True
+
+
+def client_key(request: Request) -> str:
+    # Forwarding headers are trusted only from a proxy on this machine; a
+    # client connecting directly (server bound to 0.0.0.0) could forge them to
+    # dodge the rate limit, so for those the socket address is used.
+    host = request.client.host if request.client else "?"
+    if host in ("127.0.0.1", "::1"):
+        for header in ("cf-connecting-ip", "x-forwarded-for"):
+            value = request.headers.get(header)
+            if value:
+                return value.split(",")[0].strip()
+    return host
+
+
+# ── app ──────────────────────────────────────────────────────────────────────
+
+INDEX: SearchIndex
+INDEX_PATH = ""
+EXAMPLES: list[dict] = []
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+search_limit = RateLimiter(SEARCH_PER_MIN)
+skeleton_limit = RateLimiter(SKELETON_PER_MIN)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
+    )
+    return response
+
+
+@app.get("/")
+def page() -> FileResponse:
+    return FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/info")
+def info() -> dict:
+    meta = INDEX.meta
+    return {
+        "gallery_size": meta["gallery_size"],
+        "splits": meta.get("splits", {}),
+        "deduped_captions": meta.get("deduped_captions", True),
+        "text_model": meta["text_encoder"]["model_name"].split("/")[-1],
+        "checkpoint": Path(meta["checkpoint"]).parent.name,
+        "metrics": meta.get("metrics_on_this_gallery", {}),
+        "examples": EXAMPLES,
+        "max_query_chars": MAX_QUERY_CHARS,
+        "max_k": MAX_K,
+    }
+
+
+@app.get("/api/search")
+def search(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=MAX_QUERY_CHARS),
+    k: int = Query(12, ge=1, le=MAX_K),
+    method: str = Query("hubness", pattern="^(hubness|cosine)$"),
+) -> dict:
+    if not search_limit.allow(client_key(request)):
+        raise HTTPException(429, "Too many searches - please wait a minute.")
+    query = q.strip()
+    if not query:
+        raise HTTPException(400, "Empty query.")
+    start = time.perf_counter()
+    result = INDEX.search(query, k, method)
+    result["ms"] = round((time.perf_counter() - start) * 1000, 1)
+    return result
+
+
+@app.get("/api/random")
+def random_caption() -> dict:
+    item = random.choice(INDEX.gallery)
+    return {"caption": item["caption"]}
+
+
+@app.get("/api/skeleton/{clip_id}")
+def get_skeleton(request: Request, clip_id: int) -> JSONResponse:
+    if not 0 <= clip_id < len(INDEX.gallery):
+        raise HTTPException(404, "No such clip.")
+    if not skeleton_limit.allow(client_key(request)):
+        raise HTTPException(429, "Too many requests - please wait a minute.")
+    try:
+        data = skeleton(INDEX_PATH, clip_id)
+    except Exception:
+        raise HTTPException(500, "Could not read this clip.")
+    return JSONResponse(data, headers={"Cache-Control": "public, max-age=86400"})
+
+
+def verify_examples() -> list[dict]:
+    uid_to_id = {item["uid"]: i for i, item in enumerate(INDEX.gallery)}
+    kept = []
+    for label, text, source_uid in EXAMPLE_QUERIES:
+        source = uid_to_id.get(source_uid)
+        if source is None:
+            print(f"  example {label!r}: source clip {source_uid} not in this gallery - skipped")
+            continue
+        cosine = (INDEX.embed(text) @ INDEX.pose.T).squeeze(0)
+        score = cosine * INDEX.beta - INDEX.log_norm
+        rank = int((score > score[source]).sum()) + 1
+        print(f"  example {label!r}: source clip rank {rank}")
+        if rank <= 10:
+            kept.append({"label": label, "query": text, "rank": rank})
+    return kept
+
+
+def main() -> None:
+    global INDEX, INDEX_PATH, EXAMPLES
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--index", type=Path, default=Path("/mnt/ngan/ISL-Sequences/demo_web/index_valtest"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--threads", type=int, default=4, help="torch CPU threads")
+    args = parser.parse_args()
+
+    torch.set_num_threads(args.threads)
+    t0 = time.time()
+    INDEX = SearchIndex(args.index)
+    INDEX_PATH = str(args.index)
+    print(f"loaded {len(INDEX.gallery)} clips from {args.index} in {time.time() - t0:.1f}s")
+    EXAMPLES = verify_examples()
+    print(f"{len(EXAMPLES)}/{len(EXAMPLE_QUERIES)} example queries kept (source clip in top 10)")
+    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False, access_log=True)
+
+
+if __name__ == "__main__":
+    main()
