@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
+sys.path.insert(0, str(HERE))
 from scripts.export_demo_bundle import skeleton_from_keypoints  # noqa: E402
 
 MAX_QUERY_CHARS = 300
@@ -53,6 +54,19 @@ EXAMPLE_QUERIES = [
     ("State rules", "several indian states imposed strict rules to control rising cases", "p7h6WgM5vMs--17"),
 ]
 
+# Vietnamese versions for the VI interface. The sign model reads English only,
+# so these search by caption meaning; same startup check (source clip top 10).
+VI_EXAMPLE_QUERIES = [
+    ("Ca COVID", "Ấn Độ ghi nhận hơn 75 nghìn ca COVID mới chỉ trong một ngày", "vXe3AqSrmSc--0"),
+    ("Trình báo cảnh sát", "người thân của em bé đã trình báo với cảnh sát", "ZkWBffUW1-E--29"),
+    ("Đội cricket", "Dhoni, Kohli và Rohit được chọn vào đội tuyển cricket của thập kỷ", "4Wsm_yB-Hlg--19"),
+    ("Phẫu thuật", "cuối cùng hai người quyết định làm phẫu thuật chuyển giới", "ogVGoJuwZP4--7"),
+    ("Tại ngoại", "hôm nay anh ta sẽ bị đưa ra tòa để quyết định có được tại ngoại hay không", "8vJ4u8m8lnQ--17"),
+    ("Xe nhà Ambani", "chiếc xe Scorpio được tìm thấy bên ngoài nhà của Mukesh Ambani", "In-Tl-A04VM--0"),
+    ("Quân Trung Quốc", "Trung Quốc điều hàng nghìn binh sĩ quân đội tới một thành phố", "ih45Pq0nQHg--12"),
+    ("Quy định các bang", "nhiều bang của Ấn Độ áp dụng quy định nghiêm ngặt để kiểm soát số ca tăng", "p7h6WgM5vMs--17"),
+]
+
 
 def normalize_caption(text: str) -> str:
     text = re.sub(r"[^a-z0-9' ]+", " ", text.lower().strip())
@@ -62,6 +76,16 @@ def normalize_caption(text: str) -> str:
 # ── index ────────────────────────────────────────────────────────────────────
 
 
+def is_english(text: str) -> bool:
+    """The sign model's text tower only knows English; any non-ASCII letter
+    (Vietnamese diacritics, Devanagari, ...) routes the query to caption-only."""
+    return not any(ch.isalpha() and ord(ch) > 127 for ch in text)
+
+
+def zscore(x: torch.Tensor) -> torch.Tensor:
+    return (x - x.mean()) / x.std().clamp_min(1e-6)
+
+
 class SearchIndex:
     def __init__(self, path: Path) -> None:
         from transformers import AutoModel, AutoTokenizer
@@ -69,16 +93,15 @@ class SearchIndex:
         self.meta = json.loads((path / "index.json").read_text(encoding="utf-8"))
         self.gallery = json.loads((path / "gallery.json").read_text(encoding="utf-8"))
         self.pose = F.normalize(torch.from_numpy(np.load(path / "pose_embeddings.npy")).float(), dim=-1)
-        text_bank = F.normalize(torch.from_numpy(np.load(path / "text_embeddings.npy")).float(), dim=-1)
+        self.text = F.normalize(torch.from_numpy(np.load(path / "text_embeddings.npy")).float(), dim=-1)
         self.beta = float(self.meta.get("beta", 20.0))
 
-        # Inverted-softmax column normalizer over the gallery captions (the
-        # inductive one-step form of the paper's Sinkhorn re-ranker).
-        log_norm = torch.full((self.pose.shape[0],), -float("inf"))
-        for start in range(0, text_bank.shape[0], 2048):
-            chunk = text_bank[start:start + 2048] @ self.pose.T * self.beta
-            log_norm = torch.logaddexp(log_norm, torch.logsumexp(chunk, dim=0))
-        self.log_norm = log_norm
+        # Inverted-softmax normalizers (the inductive one-step form of the
+        # paper's Sinkhorn re-ranker), one per direction:
+        #   t2v: per clip, over the gallery captions as query bank
+        #   v2t: per caption, over the gallery clips as query bank
+        self.log_norm = self._log_norm(self.text, self.pose)
+        self.log_norm_v2t = self._log_norm(self.pose, self.text)
 
         self.caption_index: dict[str, int] = {}
         for i, item in enumerate(self.gallery):
@@ -96,6 +119,22 @@ class SearchIndex:
             self.projection.eval()
         self.lock = threading.Lock()  # HF fast tokenizers are not safe to share across threads
 
+        # Caption-meaning side of hybrid search (build_caption_index.py).
+        self.captions = None
+        if (path / "caption_embeddings.npy").is_file():
+            from build_caption_index import SentenceEncoder
+
+            self.captions = F.normalize(torch.from_numpy(np.load(path / "caption_embeddings.npy")).float(), dim=-1)
+            self.caption_encoder = SentenceEncoder(self.meta["caption_model"])
+            self.caption_lock = threading.Lock()
+
+    def _log_norm(self, bank: torch.Tensor, candidates: torch.Tensor) -> torch.Tensor:
+        log_norm = torch.full((candidates.shape[0],), -float("inf"))
+        for start in range(0, bank.shape[0], 2048):
+            chunk = bank[start:start + 2048] @ candidates.T * self.beta
+            log_norm = torch.logaddexp(log_norm, torch.logsumexp(chunk, dim=0))
+        return log_norm
+
     @torch.no_grad()
     def embed(self, query: str) -> torch.Tensor:
         with self.lock:
@@ -111,14 +150,31 @@ class SearchIndex:
             pooled = self.projection(pooled)
         return F.normalize(pooled, dim=-1)
 
-    def search(self, query: str, k: int, method: str) -> dict:
-        embedding = self.embed(query)
-        cosine = (embedding @ self.pose.T).squeeze(0)
-        score = cosine if method == "cosine" else cosine * self.beta - self.log_norm
+    def search(self, query: str, k: int, mode: str) -> dict:
+        """mode "sign": the trained model only (query vs signing motion).
+        mode "hybrid": sign score + query-vs-caption meaning, z-scored and
+        summed; non-English queries use caption meaning only."""
+        cosine = (self.embed(query) @ self.pose.T).squeeze(0)
+        sign = cosine * self.beta - self.log_norm
+        english = is_english(query)
+        used = "sign"
+        if mode == "hybrid" and self.captions is not None:
+            with self.caption_lock:
+                meaning = (self.caption_encoder([query]) @ self.captions.T).squeeze(0)
+            score = zscore(sign) + zscore(meaning) if english else meaning
+            used = "hybrid" if english else "caption"
+        else:
+            score = sign
         order = torch.argsort(score, descending=True)
         truth = self.caption_index.get(normalize_caption(query))
-        truth_rank = int((order == truth).nonzero()[0, 0]) + 1 if truth is not None else None
+        # where the sign model alone ranks the exact-caption clip
+        truth_rank = int((sign > sign[truth]).sum()) + 1 if truth is not None else None
         top = order[:k].tolist()
+        # A query that is verbatim a gallery caption gets its own clip pinned
+        # first (a text lookup, not the model); truth_rank still reports where
+        # the model itself ranked it.
+        if truth is not None:
+            top = [truth] + [i for i in top if i != truth][: k - 1]
         return {
             "results": [
                 {
@@ -133,6 +189,27 @@ class SearchIndex:
                 for i in top
             ],
             "truth_rank": truth_rank,
+            "mode": used,
+            "english": english,
+        }
+
+    def meaning(self, clip_id: int, k: int) -> dict:
+        """Video -> text: the k gallery captions the sign model puts closest to
+        this clip's signing. Uses only the pose embedding - never the caption."""
+        cosine = self.pose[clip_id] @ self.text.T
+        score = cosine * self.beta - self.log_norm_v2t
+        order = torch.argsort(score, descending=True)
+        own_rank = int((score > score[clip_id]).sum()) + 1
+        return {
+            "id": clip_id,
+            "uid": self.gallery[clip_id]["uid"],
+            "caption": self.gallery[clip_id]["caption"],
+            "own_rank": own_rank,
+            "candidates": [
+                {"id": i, "caption": self.gallery[i]["caption"], "cosine": round(float(cosine[i]), 4),
+                 "is_truth": i == clip_id}
+                for i in order[:k].tolist()
+            ],
         }
 
 
@@ -239,6 +316,8 @@ def info() -> dict:
         "splits": meta.get("splits", {}),
         "deduped_captions": meta.get("deduped_captions", True),
         "text_model": meta["text_encoder"]["model_name"].split("/")[-1],
+        "caption_model": meta.get("caption_model", "").split("/")[-1],
+        "hybrid": INDEX.captions is not None,
         "checkpoint": Path(meta["checkpoint"]).parent.name,
         "metrics": meta.get("metrics_on_this_gallery", {}),
         "examples": EXAMPLES,
@@ -252,7 +331,7 @@ def search(
     request: Request,
     q: str = Query(..., min_length=1, max_length=MAX_QUERY_CHARS),
     k: int = Query(12, ge=1, le=MAX_K),
-    method: str = Query("hubness", pattern="^(hubness|cosine)$"),
+    mode: str = Query("hybrid", pattern="^(hybrid|sign)$"),
 ) -> dict:
     if not search_limit.allow(client_key(request)):
         raise HTTPException(429, "Too many searches - please wait a minute.")
@@ -260,9 +339,18 @@ def search(
     if not query:
         raise HTTPException(400, "Empty query.")
     start = time.perf_counter()
-    result = INDEX.search(query, k, method)
+    result = INDEX.search(query, k, mode)
     result["ms"] = round((time.perf_counter() - start) * 1000, 1)
     return result
+
+
+@app.get("/api/meaning/{clip_id}")
+def meaning(request: Request, clip_id: int, k: int = Query(5, ge=1, le=10)) -> dict:
+    if not 0 <= clip_id < len(INDEX.gallery):
+        raise HTTPException(404, "No such clip.")
+    if not search_limit.allow(client_key(request)):
+        raise HTTPException(429, "Too many requests - please wait a minute.")
+    return INDEX.meaning(clip_id, k)
 
 
 @app.get("/api/random")
@@ -285,19 +373,27 @@ def get_skeleton(request: Request, clip_id: int) -> JSONResponse:
 
 
 def verify_examples() -> list[dict]:
+    """Rank of each example's source clip in the default mode (what a visitor
+    sees) and with the sign model alone; offered if the default puts it top 10."""
     uid_to_id = {item["uid"]: i for i, item in enumerate(INDEX.gallery)}
+    mode = "hybrid" if INDEX.captions is not None else "sign"
     kept = []
-    for label, text, source_uid in EXAMPLE_QUERIES:
+    tagged = [("en", *e) for e in EXAMPLE_QUERIES]
+    if INDEX.captions is not None:  # Vietnamese needs the caption side
+        tagged += [("vi", *e) for e in VI_EXAMPLE_QUERIES]
+    for lang, label, text, source_uid in tagged:
         source = uid_to_id.get(source_uid)
         if source is None:
             print(f"  example {label!r}: source clip {source_uid} not in this gallery - skipped")
             continue
-        cosine = (INDEX.embed(text) @ INDEX.pose.T).squeeze(0)
-        score = cosine * INDEX.beta - INDEX.log_norm
-        rank = int((score > score[source]).sum()) + 1
-        print(f"  example {label!r}: source clip rank {rank}")
-        if rank <= 10:
-            kept.append({"label": label, "query": text, "rank": rank})
+        ranks = {}
+        for m in sorted({mode, "sign"} if lang == "en" else {mode}):
+            ids = [r["id"] for r in INDEX.search(text, len(INDEX.gallery), m)["results"]]
+            ranks[m] = ids.index(source) + 1
+        print(f"  example [{lang}] {label!r}: source clip rank {ranks}")
+        if ranks[mode] <= 10:
+            kept.append({"lang": lang, "label": label, "query": text, "rank": ranks[mode],
+                         "sign_rank": ranks.get("sign")})
     return kept
 
 
@@ -316,7 +412,7 @@ def main() -> None:
     INDEX_PATH = str(args.index)
     print(f"loaded {len(INDEX.gallery)} clips from {args.index} in {time.time() - t0:.1f}s")
     EXAMPLES = verify_examples()
-    print(f"{len(EXAMPLES)}/{len(EXAMPLE_QUERIES)} example queries kept (source clip in top 10)")
+    print(f"{len(EXAMPLES)} example queries kept (source clip in top 10)")
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False, access_log=True)
 
 

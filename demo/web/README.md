@@ -1,8 +1,15 @@
-# Web demo: English text → ISL sign clip
+# Web demo: text ⇄ ISL sign clip
 
-A FastAPI server that answers text queries over a gallery of 23,697 iSign val + test clips
-(one per distinct caption, none seen in training). The page draws each result as a skeleton
-on a canvas. Everything runs on CPU.
+A FastAPI server over a gallery of 23,697 iSign val + test clips (one per distinct caption,
+none seen in training). Everything runs on CPU.
+
+- **Text → sign:** type a sentence and get clips, each drawn as a skeleton on a canvas. The default
+  mode adds the sign model's score to how close the query is in meaning to each clip's caption
+  (multilingual MiniLM, so non-English queries also work, by caption meaning only).
+  "Signing only" is the research model on its own. A query that is exactly a gallery caption
+  has its clip pinned first.
+- **Sign → text:** click a clip to see "What does this clip mean?", the 5 gallery captions closest
+  to its signing. This uses the sign model alone and never the clip's caption.
 
 ## 1. Build the index (one time, about 3 minutes on CPU)
 
@@ -14,6 +21,12 @@ python demo/web/build_index.py \
     --manifest $M/isign_retrieval_videosplit_test.csv \
     --out /mnt/ngan/ISL-Sequences/demo_web/index_valtest \
     --keypoint-root-from /mnt/recover/ngan --keypoint-root-to /mnt/ngan
+```
+
+Then add the caption embeddings for the hybrid mode and the sign→text metrics (about 1 minute):
+
+```bash
+python demo/web/build_caption_index.py --index /mnt/ngan/ISL-Sequences/demo_web/index_valtest
 ```
 
 The manifests still point at `/mnt/recover/ngan`. The data now lives under `/mnt/ngan`, so the
@@ -36,10 +49,11 @@ tunnel in front of it rather than opening the port.
 
 | endpoint | |
 |---|---|
-| `GET /api/search?q=&k=&method=hubness\|cosine` | top-k clips (k ≤ 24, q ≤ 300 chars), 60 requests per minute per client |
+| `GET /api/search?q=&k=&mode=hybrid\|sign` | top-k clips (k ≤ 24, q ≤ 300 chars), 60 requests per minute per client |
+| `GET /api/meaning/{id}?k=5` | sign → text: the k captions closest to the clip's signing (k ≤ 10) |
 | `GET /api/skeleton/{id}` | skeleton of one clip: 0–1000 integer coordinates, -1 for a joint not detected |
 | `GET /api/info` | gallery size, metrics, example queries |
 | `GET /api/random` | a random gallery caption |
 
 The example queries are paraphrases pinned to their source clip. At startup the server measures
-the rank of each source clip and shows only the examples whose clip lands in the top 10.
+the rank of each source clip in the default mode and shows only the examples whose clip lands in the top 10.
