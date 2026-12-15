@@ -7,8 +7,10 @@ Retrieve **Indian Sign Language (ISL) videos from English sentences, and English
 | | |
 |---|---|
 | **Task** | Bidirectional sentence-level retrieval: text → sign video, sign video → text |
-| **Data** | iSign v1.1 (ISL news and educational videos), keypoints extracted with MediaPipe Holistic |
-| **Headline result** | **61.4% Recall@10** on the full 11,934-candidate test pool (three-model ensemble + Sinkhorn re-ranking) |
+| **Data** | iSign v1.1: 119,350 cleaned sentence pairs, MediaPipe Holistic keypoints (1,662 dims per frame) |
+| **Headline result** | **R@10 0.561** against 11,934 candidates (single model, mean of 3 seeds); **0.614** with a 3-seed ensemble + Sinkhorn re-ranking |
+| **vs. matched baseline** | **+0.046 R@10** over a parameter-matched uniform-fusion encoder (95% CI [0.039, 0.053], p < 0.0001) |
+| **Replication** | +0.049 R@10 on How2Sign (American Sign Language) with the same recipe |
 | **Demo** | FastAPI web app + offline Streamlit app, CPU only ([`demo/`](demo/)) |
 
 ---
@@ -16,23 +18,25 @@ Retrieve **Indian Sign Language (ISL) videos from English sentences, and English
 ## Method
 
 ```
-pose keypoints ──> Hand-aware frame encoder ──> Keypoint Conformer ──> attention pool ──┐
-                   (hands query body/face                                                ├─> shared 384-d space ── InfoNCE
-                    via residual cross-attention)                                        │
-English caption ─> Sentence encoder (MiniLM / bge, fine-tuned) ─────────────────────────┘
+pose keypoints ──> Hand-aware frame encoder ──> strided conv (T/4) ──> 4 × Conformer ──> attention pool ──┐
+                   (hands query pose/face                                                                  ├─> shared space ── InfoNCE
+                    via residual cross-attention)                                                          │
+English caption ─> bge-large-en-v1.5, fine-tuned ──> mean pooling ─────────────────────────────────────────┘
 ```
 
 - **Hand-aware frame encoder.** Hand keypoints carry most of the lexical content of a sign, so they drive the representation; body and face only *add* context through a lightweight residual cross-attention where the hands are the query.
-- **Keypoint Conformer** (self-attention + convolution) over time, with temporal downsampling and attention pooling.
-- **Contrastive training (CLIP-style).** Both encoders are trained jointly with InfoNCE and a cross-batch memory. Captions that are near-duplicates in a batch become *soft positives* rather than false hard negatives.
+- **Keypoint Conformer** (self-attention + convolution) over time, with strided-convolution downsampling and attention pooling.
+- **Contrastive training (CLIP-style).** Both encoders are trained jointly with InfoNCE. Captions that are near-duplicates in a batch become *soft positives* rather than false hard negatives.
+- **Fine-tuning the text encoder matters, its size barely does:** freezing it costs −0.071 R@10, while swapping bge-large for the 15× smaller MiniLM costs only −0.003 (not significant).
 - **Hubness correction at test time.** Sinkhorn re-ranking for the offline benchmark; an inductive inverted-softmax variant for live queries in the demo.
 
 ## Evaluation done carefully
 
-- **No leakage between splits.** iSign cuts one source video into many clips, so clips are grouped by source video *before* splitting ([`src/data/resplit_by_video.py`](src/data/resplit_by_video.py), audited by [`check_split_leakage.py`](src/data/check_split_leakage.py)).
+- **No leakage between splits.** A naive segment-level split leaked **81.7% of video IDs** across partitions, because iSign cuts one source video into many clips. Clips are therefore grouped by source video *before* splitting (3,418 / 451 / 426 videos, 0 shared) ([`src/data/resplit_by_video.py`](src/data/resplit_by_video.py), audited by [`check_split_leakage.py`](src/data/check_split_leakage.py)).
 - **Full-pool numbers.** The headline result ranks against all 11,934 test candidates, not a small gallery.
 - **Ablations, multiple seeds and significance tests** ([`scripts/run_ablation.sh`](scripts/run_ablation.sh), [`scripts/run_significance.sh`](scripts/run_significance.sh), [`src/retrieval/bootstrap_compare.py`](src/retrieval/bootstrap_compare.py)).
 - **Cross-dataset check on How2Sign** (ASL, official splits) in [`cross_dataset/`](cross_dataset/).
+- **Robustness and negative results** reported, not hidden: input corruption, a selection-bias check on clips removed by quality control, and ideas that did not help (dictionary pretraining, velocity features, a memory bank without momentum encoder).
 - Error analysis, attention analysis and robustness evaluation in [`src/retrieval/`](src/retrieval/).
 
 ## Demo
