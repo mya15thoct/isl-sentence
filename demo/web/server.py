@@ -1,7 +1,8 @@
-"""Public web demo: English text -> Indian Sign Language clip retrieval.
+"""Public web demo: text <-> Indian Sign Language clip retrieval.
 
 Serves a single page (static/index.html) plus a small JSON API over an index
-built by demo/web/build_index.py. Runs on CPU only.
+built by demo/web/build_index.py (sentences) and, if present, a word-sign
+index from demo/web/build_word_index.py (Words tab). Runs on CPU only.
 
   demo/web/.venv/bin/python demo/web/server.py \
       --index /mnt/ngan/ISL-Sequences/demo_web/index_valtest --port 8000
@@ -246,19 +247,27 @@ class SearchIndex:
 
 @lru_cache(maxsize=4096)
 def skeleton(index_path: str, clip_id: int) -> dict:
-    """Display skeleton for one clip, read from its original keypoint file.
+    """Display skeleton for one sentence clip (25 fps source): ~8 fps, at
+    least 48 frames (or every frame of a short clip), at most 120."""
+    return skeleton_data(INDEX.gallery[clip_id]["keypoint_path"], fps=25.0, step=3, min_frames=48, max_frames=120)
+
+
+def skeleton_data(keypoint_path: str, fps: float, step: int, min_frames: int, max_frames: int,
+                  aspect: float = 1.0) -> dict:
+    """Display skeleton read from an original keypoint file.
 
     Pose + both hands, fitted to a unit box with one uniform scale (same
     percentile fit as demo/app.py:skeleton_gif). Coordinates are sent as
     integers 0..1000; -1 marks a joint that was not detected in that frame.
+    ``aspect`` (video width / height) restores true proportions: MediaPipe x
+    is in units of frame width and y of frame height.
     """
-    item = INDEX.gallery[clip_id]
-    keypoints = np.nan_to_num(np.asarray(np.load(item["keypoint_path"], mmap_mode="r"), dtype=np.float32))
+    keypoints = np.nan_to_num(np.asarray(np.load(keypoint_path, mmap_mode="r"), dtype=np.float32))
     total = int(keypoints.shape[0])
-    # ~8 fps of the 25 fps source, at least 48 frames (or every frame of a short clip), at most 120
-    num_frames = max(1, int(np.clip(round(total / 3), min(total, 48), 120)))
+    num_frames = max(1, int(np.clip(round(total / step), min(total, min_frames), max_frames)))
     xy, valid, total = skeleton_from_keypoints(keypoints, num_frames)
     xy = xy.astype(np.float32)
+    xy[..., 0] *= aspect
     valid = valid.astype(bool)
 
     points = xy[valid]
@@ -271,9 +280,113 @@ def skeleton(index_path: str, clip_id: int) -> dict:
     unit = np.clip((xy - center) / span + 0.5, 0.0, 1.0)
     coords = np.rint(unit * 1000).astype(np.int32)
     coords[~valid] = -1
-    ms = int(np.clip(1000.0 * (total / 25.0) / num_frames, 40, 160))
+    ms = int(np.clip(1000.0 * (total / fps) / num_frames, 40, 160))
     return {"frames": num_frames, "joints": int(xy.shape[1]), "ms_per_frame": ms,
             "xy": coords.reshape(-1).tolist()}
+
+
+# ── word signs ───────────────────────────────────────────────────────────────
+
+
+class WordIndex:
+    """Word-level signs (build_word_index.py): look a word up in English or
+    Vietnamese, spell a sentence as a sequence of known word signs, and show
+    what a recognizer that never saw a clip thinks it is (5-fold, out-of-fold)."""
+
+    def __init__(self, path: Path, encoder=None, encoder_lock=None) -> None:
+        from word_labels import is_stopword, singular, tokenize
+
+        self._tokenize, self._singular, self._stop = tokenize, singular, is_stopword
+        data = json.loads((path / "words.json").read_text(encoding="utf-8"))
+        self.classes, self.clips = data["classes"], data["clips"]
+        self.oof = json.loads((path / "oof.json").read_text())
+        self.meta = json.loads((path / "meta.json").read_text())
+        self.alias: dict[str, int] = {}
+        names, owner = [], []
+        for c, item in enumerate(self.classes):
+            for a in item["en_aliases"] + item["vi_aliases"]:
+                key = " ".join(tokenize(a))
+                self.alias.setdefault(key, c)
+                names.append(a)
+                owner.append(c)
+        self.max_ngram = max(len(k.split()) for k in self.alias)
+        self.owner = torch.tensor(owner)
+        self.encoder, self.encoder_lock = encoder, encoder_lock
+        self.alias_emb = None
+        if encoder is not None:
+            with encoder_lock:
+                self.alias_emb = F.normalize(encoder(names), dim=-1)
+
+    def card(self, c: int, score: float | None = None, exact: bool = False) -> dict:
+        item = self.classes[c]
+        return {"word": c, "label": item["label"], "en": item["en"], "vi": item["vi"],
+                "clips": len(item["clips"]), "first_clip": item["clips"][0], "accuracy": item["accuracy"],
+                "score": None if score is None else round(score, 4), "exact": exact}
+
+    def lookup(self, tokens: list[str]) -> int | None:
+        key = " ".join(tokens)
+        if key in self.alias:
+            return self.alias[key]
+        for form in self._singular(tokens[-1])[1:]:
+            c = self.alias.get(" ".join(tokens[:-1] + [form]))
+            if c is not None:
+                return c
+        return None
+
+    def sequence(self, tokens: list[str]) -> list[dict]:
+        """Greedy longest match of the query's words against known signs."""
+        out, i = [], 0
+        while i < len(tokens):
+            for n in range(min(self.max_ngram, len(tokens) - i), 0, -1):
+                c = self.lookup(tokens[i:i + n])
+                if c is not None:
+                    out.append({"text": " ".join(tokens[i:i + n]), "word": c, "clip": self.classes[c]["clips"][0],
+                                "en": self.classes[c]["en"], "vi": self.classes[c]["vi"]})
+                    i += n
+                    break
+            else:
+                if not self._stop(tokens[i]):
+                    out.append({"text": tokens[i], "word": None})
+                i += 1
+        return out
+
+    def search(self, query: str, k: int) -> dict:
+        tokens = self._tokenize(query)
+        exact = self.lookup(tokens) if tokens else None
+        ranked: list[tuple[int, float]] = []
+        if self.alias_emb is not None:
+            with self.encoder_lock:
+                q = F.normalize(self.encoder([query]), dim=-1)
+            sim = (q @ self.alias_emb.T).squeeze(0)
+            best = torch.full((len(self.classes),), -1.0).scatter_reduce(0, self.owner, sim, reduce="amax")
+            ranked = [(int(c), float(best[c])) for c in torch.argsort(best, descending=True)[:k]]
+        cards = []
+        if exact is not None:
+            cards.append(self.card(exact, 1.0, True))
+        cards += [self.card(c, s) for c, s in ranked if c != exact][: k - len(cards)]
+        seq = self.sequence(tokens) if len(tokens) > 1 else []
+        if len(seq) == 1 and seq[0]["word"] is not None:  # one multi-word sign, not a sentence
+            seq = []
+        return {"matches": cards, "sequence": seq}
+
+    def word(self, c: int) -> dict:
+        out = self.card(c)
+        out["clip_ids"] = self.classes[c]["clips"]
+        return out
+
+    def recognize(self, clip_id: int) -> dict:
+        o = self.oof[clip_id]
+        truth = self.clips[clip_id]["label"]
+        return {"clip": clip_id, "truth": self.card(truth), "rank": o["rank"],
+                "candidates": [dict(self.card(c), p=p, is_truth=c == truth) for c, p in zip(o["top"], o["p"])]}
+
+
+@lru_cache(maxsize=4096)
+def word_skeleton(clip_id: int) -> dict:
+    """Word clips are short phone videos (~30 fps, 2-3 s): every other frame."""
+    clip = WORDS.clips[clip_id]
+    return skeleton_data(clip["keypoint_path"], fps=30.0, step=2, min_frames=36, max_frames=60,
+                         aspect=clip.get("aspect", 16 / 9))
 
 
 # ── rate limiting ────────────────────────────────────────────────────────────
@@ -317,6 +430,7 @@ def client_key(request: Request) -> str:
 
 INDEX: SearchIndex
 INDEX_PATH = ""
+WORDS: WordIndex | None = None
 EXAMPLES: list[dict] = []
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 search_limit = RateLimiter(SEARCH_PER_MIN)
@@ -354,6 +468,11 @@ def info() -> dict:
         "examples": EXAMPLES,
         "max_query_chars": MAX_QUERY_CHARS,
         "max_k": MAX_K,
+        "words": None if WORDS is None else {
+            "count": len(WORDS.classes), "clips": len(WORDS.clips), "metrics": WORDS.meta["metrics"],
+            "source": WORDS.meta.get("source", ""),
+            "all": [{"word": c, "en": w["en"], "vi": w["vi"]} for c, w in enumerate(WORDS.classes)],
+        },
     }
 
 
@@ -403,6 +522,56 @@ def get_skeleton(request: Request, clip_id: int) -> JSONResponse:
     return JSONResponse(data, headers={"Cache-Control": "public, max-age=86400"})
 
 
+def require_words() -> WordIndex:
+    if WORDS is None:
+        raise HTTPException(404, "Word signs are not loaded on this server.")
+    return WORDS
+
+
+@app.get("/api/words/search")
+def words_search(request: Request, q: str = Query(..., min_length=1, max_length=MAX_QUERY_CHARS),
+                 k: int = Query(8, ge=1, le=MAX_K)) -> dict:
+    words = require_words()
+    if not search_limit.allow(client_key(request)):
+        raise HTTPException(429, "Too many searches - please wait a minute.")
+    if not q.strip():
+        raise HTTPException(400, "Empty query.")
+    start = time.perf_counter()
+    result = words.search(q.strip(), k)
+    result["ms"] = round((time.perf_counter() - start) * 1000, 1)
+    return result
+
+
+@app.get("/api/words/word/{word_id}")
+def words_word(word_id: int) -> dict:
+    words = require_words()
+    if not 0 <= word_id < len(words.classes):
+        raise HTTPException(404, "No such word.")
+    return words.word(word_id)
+
+
+@app.get("/api/words/recognize/{clip_id}")
+def words_recognize(clip_id: int) -> dict:
+    words = require_words()
+    if not 0 <= clip_id < len(words.clips):
+        raise HTTPException(404, "No such clip.")
+    return words.recognize(clip_id)
+
+
+@app.get("/api/words/skeleton/{clip_id}")
+def words_skeleton(request: Request, clip_id: int) -> JSONResponse:
+    words = require_words()
+    if not 0 <= clip_id < len(words.clips):
+        raise HTTPException(404, "No such clip.")
+    if not skeleton_limit.allow(client_key(request)):
+        raise HTTPException(429, "Too many requests - please wait a minute.")
+    try:
+        data = word_skeleton(clip_id)
+    except Exception:
+        raise HTTPException(500, "Could not read this clip.")
+    return JSONResponse(data, headers={"Cache-Control": "public, max-age=86400"})
+
+
 def verify_examples() -> list[dict]:
     """Rank of each example's source clip in the default mode (what a visitor
     sees) and with the sign model alone; offered if the default puts it top 10."""
@@ -429,9 +598,11 @@ def verify_examples() -> list[dict]:
 
 
 def main() -> None:
-    global INDEX, INDEX_PATH, EXAMPLES
+    global INDEX, INDEX_PATH, EXAMPLES, WORDS
     parser = argparse.ArgumentParser()
     parser.add_argument("--index", type=Path, default=Path("/mnt/ngan/ISL-Sequences/demo_web/index_valtest"))
+    parser.add_argument("--words", type=Path, default=Path("/mnt/ngan/ISL-Sequences/word_demo/index"),
+                        help="word-sign index from build_word_index.py (skipped if missing)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--threads", type=int, default=4, help="torch CPU threads")
@@ -444,6 +615,9 @@ def main() -> None:
     print(f"loaded {len(INDEX.gallery)} clips from {args.index} in {time.time() - t0:.1f}s")
     EXAMPLES = verify_examples()
     print(f"{len(EXAMPLES)} example queries kept (source clip in top 10)")
+    if (args.words / "words.json").is_file():
+        WORDS = WordIndex(args.words, getattr(INDEX, "caption_encoder", None), getattr(INDEX, "caption_lock", None))
+        print(f"loaded {len(WORDS.classes)} word signs ({len(WORDS.clips)} clips) from {args.words}")
     uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False, access_log=True)
 
 

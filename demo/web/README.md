@@ -36,6 +36,27 @@ The manifests still point at `/mnt/recover/ngan`. The data now lives under `/mnt
 two `--keypoint-root-*` flags rewrite the paths. Skeletons are not exported: the server reads
 a clip's original keypoint `.npy` when the clip is shown.
 
+## 1b. Word signs (optional "Words" tab)
+
+309 everyday ISL words, ~8,000 short phone recordings, from the Hugging Face dataset
+`GiaKietCP/Indian-Sign-Language` (61 GB of video). `extract_words.py` downloads one clip at a time,
+runs the repo's MediaPipe Holistic extractor (`src/keypoints/holistic.py`) and deletes the video, so
+only float16 keypoints (~1 GB) stay on disk. It needs mediapipe 0.10.x (legacy `solutions` API), which
+has no wheel for Python 3.13, hence a separate Python 3.11 env:
+
+```bash
+conda create -p /mnt/ngan/ISL-Sequences/word_demo/mpenv python=3.11
+/mnt/ngan/ISL-Sequences/word_demo/mpenv/bin/pip install mediapipe==0.10.21 "numpy<2" opencv-python-headless huggingface_hub
+/mnt/ngan/ISL-Sequences/word_demo/mpenv/bin/python demo/web/extract_words.py \
+    --out /mnt/ngan/ISL-Sequences/word_demo/keypoints --workers 24          # ~80 min on 32 cores, resumable
+demo/web/.venv/bin/python demo/web/build_word_index.py --root /mnt/ngan/ISL-Sequences/word_demo
+```
+
+`build_word_index.py` trains a small recognizer (temporal CNN + BiGRU on pose and hand keypoints) with
+5-fold cross-validation stratified by word, so every clip gets a "which word is this?" prediction from a
+model that never saw it. English and Vietnamese names of the words are in `word_labels.py`. The server
+loads `--words /mnt/ngan/ISL-Sequences/word_demo/index` if it exists and then shows the Words tab.
+
 ## 2. Run the server
 
 ```bash
@@ -57,6 +78,10 @@ tunnel in front of it rather than opening the port.
 | `GET /api/skeleton/{id}` | skeleton of one clip: 0–1000 integer coordinates, -1 for a joint not detected |
 | `GET /api/info` | gallery size, metrics, example queries |
 | `GET /api/random` | a random gallery caption |
+| `GET /api/words/search?q=&k=8` | word lookup (EN/VI, exact name then meaning) and, for a sentence, its word-by-word sign sequence |
+| `GET /api/words/word/{id}` | one word: names, clip ids, recognition accuracy |
+| `GET /api/words/recognize/{clip}` | out-of-fold top-5 words for one word clip |
+| `GET /api/words/skeleton/{clip}` | skeleton of one word clip (same format as above) |
 
 The example queries are paraphrases pinned to their source clip. At startup the server measures
 the rank of each source clip in the default mode and shows only the examples whose clip lands in the top 10.

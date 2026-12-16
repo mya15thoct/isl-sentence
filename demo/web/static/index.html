@@ -81,6 +81,32 @@
   ol.cands .s { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .actual { margin-top: 14px; padding: 10px 12px; border-radius: 9px; background: var(--bg); border: 1px dashed var(--line); }
   .actual .label { display: block; margin-bottom: 2px; }
+
+  /* tabs + word signs */
+  .tabs { display: flex; gap: 6px; margin: 0 0 18px; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent;
+                 color: var(--muted); padding: 8px 14px; font-weight: 600; }
+  .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+  #wq { flex: 1 1 420px; min-width: 0; padding: 12px 14px; font-size: 16px; color: var(--text);
+        background: var(--panel); border: 1px solid var(--line); border-radius: 10px; outline: none; }
+  #wq:focus { border-color: var(--accent); }
+  .seq { display: grid; grid-template-columns: minmax(220px, 340px) 1fr; gap: 20px; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 18px; }
+  @media (max-width: 640px) { .seq { grid-template-columns: 1fr; } }
+  .seq h3 { margin: 0 0 6px; font-size: 17px; }
+  .tokens { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+  .tok { padding: 4px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); font-size: 14px; }
+  .tok.miss { color: var(--muted); border-style: dashed; background: transparent; }
+  .tok.on { border-color: var(--accent); background: var(--accent); color: #0b1520; }
+  .tok small { display: block; font-size: 11px; opacity: .8; }
+  .wname { font-size: 17px; font-weight: 600; margin-top: 8px; }
+  .wvi { color: var(--muted); font-size: 14px; }
+  .allwords { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .allwords button { padding: 3px 9px; font-size: 13px; border-radius: 8px; }
+  .clipnav { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+  .clipnav button { padding: 2px 8px; font-size: 12px; border-radius: 6px; min-width: 32px; }
+  .clipnav button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .clipnav button.bad { text-decoration: underline wavy var(--warn); }
 </style>
 </head>
 <body>
@@ -92,6 +118,12 @@
       <button type="button" data-lang="vi" aria-pressed="false">VI</button>
     </div>
   </header>
+  <nav class="tabs" role="tablist" id="tabs" hidden>
+    <button type="button" role="tab" data-tab="sent" aria-selected="true" data-i18n="tab_sent"></button>
+    <button type="button" role="tab" data-tab="words" aria-selected="false" data-i18n="tab_words"></button>
+  </nav>
+
+  <section id="tab-sent">
   <p class="sub" data-i18n-html="sub"></p>
 
   <form id="form" autocomplete="off">
@@ -123,13 +155,35 @@
   </div>
 
   <p class="notice" data-i18n="notice"></p>
+  </section>
 
-  <details class="about">
+  <section id="tab-words" hidden>
+    <p class="sub" data-i18n-html="w_sub"></p>
+    <form id="wform" autocomplete="off">
+      <input id="wq" maxlength="300" data-i18n-ph="w_placeholder" data-i18n-aria="query_label">
+      <button class="primary" type="submit" data-i18n="search"></button>
+      <button type="button" id="wrandom" data-i18n="w_random"></button>
+    </form>
+    <div class="row"><span class="label" data-i18n="try"></span><span id="wexamples" class="row" style="margin:0"></span></div>
+    <div id="wstatus" style="margin:22px 0 12px;min-height:24px;color:var(--muted)"></div>
+    <div id="wseq"></div>
+    <div id="wgrid" class="grid"></div>
+    <details class="about" id="wall-box">
+      <summary id="wall-summary"></summary>
+      <div class="allwords" id="wall"></div>
+    </details>
+    <details class="about">
+      <summary data-i18n="w_about_summary"></summary>
+      <div id="wabout"></div>
+    </details>
+  </section>
+
+  <details class="about" id="about-box">
     <summary data-i18n="about_summary"></summary>
     <div id="about"></div>
   </details>
 
-  <details class="data" open>
+  <details class="data" id="data-box" open>
     <summary data-i18n="data_summary"></summary>
     <p data-i18n-html="data_text"></p>
     <pre>@inproceedings{iSign-2024,
@@ -166,6 +220,29 @@
   </div>
 </dialog>
 
+<dialog id="wdlg" aria-labelledby="wdlg-title">
+  <button class="close" id="wdlg-close" data-i18n-aria="close">×</button>
+  <div class="dlg">
+    <div>
+      <canvas id="wdlg-canvas" data-i18n-title="click_pause"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--pose)"></i><span data-i18n="body"></span></span>
+        <span><i style="background:var(--left)"></i><span data-i18n="left_hand"></span></span>
+        <span><i style="background:var(--right)"></i><span data-i18n="right_hand"></span></span>
+      </div>
+      <div class="label" style="margin-top:8px" id="wdlg-clips-label"></div>
+      <div class="clipnav" id="wdlg-clips"></div>
+    </div>
+    <div>
+      <div class="wname" id="wdlg-word" style="margin:0 36px 6px 0"></div>
+      <h2 id="wdlg-title" data-i18n="w_dlg_title"></h2>
+      <p class="note" data-i18n="w_dlg_note"></p>
+      <ol class="cands" id="wdlg-cands"></ol>
+      <div class="actual"><div class="label" id="wdlg-acc"></div></div>
+    </div>
+  </div>
+</dialog>
+
 <script>
 "use strict";
 // ── strings ─────────────────────────────────────────────────────────────────
@@ -173,7 +250,7 @@
 const I18N = {
   en: {
     doc_title: "ISL Sign Retrieval — text ⇄ sign",
-    title: "Indian Sign Language — sentence retrieval",
+    title: "Indian Sign Language — sentence and word search",
     sub: "Type a sentence to find sign-language clips that express it. <b>Click any clip</b> to see what the model " +
          "thinks it means: it reads only the signing motion and picks the closest sentences. Clips are drawn from the " +
          "body and hand keypoints the model reads; no video is shown.",
@@ -237,10 +314,47 @@ const I18N = {
     about_pin: "A pinned 📌 clip is a plain text lookup: your query is exactly its caption.",
     table_head: ["Direction", "R@1", "R@5", "R@10", "Median rank"],
     row_v2t: "Sign → text (click a clip)", row_t2v: "Text → sign (signing only)",
+    tab_sent: "Sentences", tab_words: "Words",
+    w_sub: "Look up a word (English or Vietnamese) to see how it is signed, or type a short sentence to see it " +
+           "<b>signed word by word</b>. <b>Click any clip</b> to see which word a recognizer, reading only the " +
+           "motion, thinks it is.",
+    w_placeholder: "e.g. my mother is a doctor",
+    w_random: "Random word",
+    w_examples: [["hello", "hello"], ["thank you", "thank you"], ["My mother is a doctor", "my mother is a doctor"],
+                 ["Good morning teacher", "good morning teacher"], ["The black cat is sick", "the black cat is sick"],
+                 ["elephant", "elephant"]],
+    w_closest: (n) => `Closest of ${n} signed words.`,
+    w_exact: "exact word",
+    w_sim: (s) => `similarity ${s.toFixed(2)}`,
+    w_clips: (n) => `${n} clips`,
+    w_seq_title: "Your sentence, sign by sign",
+    w_seq_note: "Each known word is played in order with one recorded clip. Real ISL has its own grammar and word " +
+                "order, so this is a word-by-word gloss, not a translation. Dashed words have no sign in the dictionary.",
+    w_no_sign: "no sign",
+    w_hint: "Which word is this? →",
+    w_card_aria: (w) => `Sign for ${w}. Open its clips.`,
+    w_dlg_title: "Which word is this clip?",
+    w_dlg_note: "Top 5 words from a recognizer that reads only the pose and hand motion. It never saw this clip in " +
+                "training (5-fold cross-validation: each clip is scored by the model trained on the other 4 folds).",
+    w_clip_list: (n) => `${n} recordings of this word, pick one:`,
+    w_word_acc: (a, r) => `Recognized correctly for ${a} of this word's clips. This clip: true word ranked #${r}.`,
+    w_all: (n) => `All ${n} words`,
+    w_about_summary: "About the word signs",
+    w_about: (i) => [
+      `${i.words} everyday ISL words, ${i.clips} short recordings (about 26 per word), from the Hugging Face dataset ` +
+        `${i.source}. Body and hand keypoints were extracted with MediaPipe Holistic, as for the sentence clips; ` +
+        "no video is stored or shown.",
+      `Recognizer: a small temporal CNN + BiGRU over pose and hand keypoints, trained on CPU. Accuracy over all ` +
+        `clips, each scored by a model that never saw it: top-1 ${i.top1}, top-5 ${i.top5}. Folds are random per ` +
+        "word, so the same signer can appear in training and test.",
+      "Word lookup: exact English or Vietnamese names first, then by meaning (multilingual MiniLM over the word " +
+        "names), so synonyms and translations still find a sign.",
+    ],
+    w_none: "No word matched.",
   },
   vi: {
     doc_title: "Tra cứu ký hiệu ISL — chữ ⇄ ký hiệu",
-    title: "Ngôn ngữ ký hiệu Ấn Độ — tra cứu theo câu",
+    title: "Ngôn ngữ ký hiệu Ấn Độ — tra cứu câu và từ",
     sub: "Gõ một câu (tiếng Anh hoặc tiếng Việt) để tìm các clip ngôn ngữ ký hiệu diễn đạt câu đó. " +
          "<b>Bấm vào một clip bất kỳ</b> để xem mô hình hiểu clip đó nghĩa là gì: mô hình chỉ đọc chuyển động ký hiệu " +
          "rồi chọn những câu gần nhất. Clip được vẽ từ các điểm mốc (keypoint) cơ thể và bàn tay mà mô hình đọc; " +
@@ -306,6 +420,43 @@ const I18N = {
     about_pin: "Clip có ghim 📌 là tra cứu chữ đơn thuần: câu bạn gõ trùng đúng caption của clip đó.",
     table_head: ["Chiều", "R@1", "R@5", "R@10", "Hạng trung vị"],
     row_v2t: "Ký hiệu → chữ (bấm vào clip)", row_t2v: "Chữ → ký hiệu (chỉ ký hiệu)",
+    tab_sent: "Câu", tab_words: "Từ",
+    w_sub: "Tra một từ (tiếng Anh hoặc tiếng Việt) để xem ký hiệu của nó, hoặc gõ một câu ngắn để xem câu đó " +
+           "<b>ra dấu từng từ</b>. <b>Bấm vào một clip bất kỳ</b> để xem bộ nhận dạng, chỉ dựa vào chuyển động, " +
+           "đoán đó là từ gì.",
+    w_placeholder: "ví dụ: mẹ tôi là bác sĩ",
+    w_random: "Từ ngẫu nhiên",
+    w_examples: [["xin chào", "xin chào"], ["cảm ơn", "cảm ơn"], ["Mẹ tôi là bác sĩ", "mẹ tôi là bác sĩ"],
+                 ["Chào buổi sáng thầy giáo", "chào buổi sáng thầy giáo"], ["Con mèo đen bị ốm", "con mèo đen bị ốm"],
+                 ["con voi", "con voi"]],
+    w_closest: (n) => `Các từ gần nhất trong ${n} từ có ký hiệu.`,
+    w_exact: "đúng từ",
+    w_sim: (s) => `độ giống ${s.toFixed(2)}`,
+    w_clips: (n) => `${n} clip`,
+    w_seq_title: "Câu của bạn, ra dấu từng từ",
+    w_seq_note: "Mỗi từ có trong từ điển được phát lần lượt bằng một clip ghi sẵn. Ngôn ngữ ký hiệu Ấn Độ có ngữ pháp " +
+                "và trật tự từ riêng, nên đây là ra dấu từng từ, không phải bản dịch. Từ viền đứt là từ chưa có ký hiệu.",
+    w_no_sign: "chưa có",
+    w_hint: "Clip này là từ gì? →",
+    w_card_aria: (w) => `Ký hiệu của ${w}. Mở các clip.`,
+    w_dlg_title: "Clip này là từ gì?",
+    w_dlg_note: "5 từ hàng đầu theo bộ nhận dạng, chỉ đọc chuyển động cơ thể và bàn tay. Bộ nhận dạng chưa từng thấy " +
+                "clip này khi huấn luyện (kiểm định chéo 5 phần: mỗi clip được chấm bởi mô hình huấn luyện trên 4 phần còn lại).",
+    w_clip_list: (n) => `${n} bản ghi của từ này, chọn một:`,
+    w_word_acc: (a, r) => `Nhận đúng ${a} số clip của từ này. Clip này: từ đúng xếp hạng #${r}.`,
+    w_all: (n) => `Toàn bộ ${n} từ`,
+    w_about_summary: "Về phần ký hiệu từng từ",
+    w_about: (i) => [
+      `${i.words} từ ISL thông dụng, ${i.clips} bản ghi ngắn (khoảng 26 bản mỗi từ), từ bộ dữ liệu Hugging Face ` +
+        `${i.source}. Keypoint cơ thể và bàn tay được trích bằng MediaPipe Holistic như với clip câu; không lưu ` +
+        "và không hiển thị video.",
+      `Bộ nhận dạng: CNN thời gian + BiGRU nhỏ trên keypoint tư thế và bàn tay, huấn luyện trên CPU. Độ chính xác ` +
+        `trên toàn bộ clip, mỗi clip được chấm bởi mô hình chưa từng thấy nó: top-1 ${i.top1}, top-5 ${i.top5}. ` +
+        "Các phần được chia ngẫu nhiên theo từ, nên cùng một người ra dấu có thể xuất hiện cả khi huấn luyện lẫn kiểm tra.",
+      "Tra từ: khớp đúng tên tiếng Anh hoặc tiếng Việt trước, sau đó theo nghĩa (MiniLM đa ngôn ngữ trên tên các từ), " +
+        "nên từ đồng nghĩa và bản dịch vẫn tìm ra ký hiệu.",
+    ],
+    w_none: "Không tìm thấy từ nào.",
   },
 };
 
@@ -341,19 +492,22 @@ function el(tag, cls, text) {
   return node;
 }
 
-function fetchSkeleton(id) {
-  if (!skeletonCache.has(id)) {
-    skeletonCache.set(id, fetch(`/api/skeleton/${id}`)
+// kind "s": sentence clip, "w": word clip
+function fetchSkeleton(id, kind = "s") {
+  const key = `${kind}:${id}`;
+  if (!skeletonCache.has(key)) {
+    const url = kind === "w" ? `/api/words/skeleton/${id}` : `/api/skeleton/${id}`;
+    skeletonCache.set(key, fetch(url)
       .then((res) => { if (!res.ok) throw new Error(res.status); return res.json(); })
-      .catch(() => { skeletonCache.delete(id); return { frames: 0, error: true }; }));
+      .catch(() => { skeletonCache.delete(key); return { frames: 0, error: true }; }));
   }
-  return skeletonCache.get(id);
+  return skeletonCache.get(key);
 }
 
 // ── skeleton player ─────────────────────────────────────────────────────────
 class Player {
-  constructor(canvas, clipId) {
-    this.canvas = canvas; this.clipId = clipId; this.data = null;
+  constructor(canvas, clipId, kind = "s") {
+    this.canvas = canvas; this.clipId = clipId; this.kind = kind; this.data = null;
     this.paused = false; this.frame = -1; this.t0 = performance.now(); this.pausedAt = 0;
     this.resize();
   }
@@ -362,7 +516,7 @@ class Player {
     const size = Math.round(this.canvas.clientWidth * dpr) || 260;
     if (this.canvas.width !== size) { this.canvas.width = size; this.canvas.height = size; this.frame = -1; }
   }
-  async load() { this.data = await fetchSkeleton(this.clipId); this.frame = -1; this.t0 = performance.now(); }
+  async load() { this.data = await fetchSkeleton(this.clipId, this.kind); this.frame = -1; this.t0 = performance.now(); }
   toggle() {
     if (this.paused) { this.t0 += performance.now() - this.pausedAt; } else { this.pausedAt = performance.now(); }
     this.paused = !this.paused;
@@ -385,8 +539,8 @@ class Player {
     this.frame = f;
     this.draw(ctx, W, f);
   }
-  draw(ctx, W, f) {
-    const J = this.data.joints, base = f * J * 2, xy = this.data.xy;
+  draw(ctx, W, f, data = this.data) {
+    const J = data.joints, base = f * J * 2, xy = data.xy;
     const pad = W * 0.04, S = W - 2 * pad;
     const X = (j) => pad + xy[base + 2 * j] / 1000 * S;
     const Y = (j) => pad + xy[base + 2 * j + 1] / 1000 * S;
@@ -424,13 +578,49 @@ class Player {
   }
 }
 
+// Plays several word clips back to back (a sentence signed word by word),
+// with a short hold on the last frame of each; onWord(i) marks the current word.
+class SeqPlayer extends Player {
+  constructor(canvas, clipIds, onWord) { super(canvas, null, "w"); this.ids = clipIds; this.onWord = onWord; this.cur = -1; }
+  async load() {
+    this.datas = await Promise.all(this.ids.map((id) => fetchSkeleton(id, "w")));
+    this.data = { frames: 1 }; this.frame = -1; this.t0 = performance.now();
+  }
+  tick(now) {
+    if (!this.datas) return super.tick(now);
+    const time = this.paused ? this.pausedAt : now;
+    const HOLD = 350;
+    const durs = this.datas.map((d) => (d.frames ? d.frames * d.ms_per_frame : 0) + HOLD);
+    const total = durs.reduce((a, b) => a + b, 0) + 600;
+    let t = (time - this.t0) % total, i = 0;
+    while (i < durs.length && t >= durs[i]) { t -= durs[i]; i++; }
+    if (i >= durs.length) i = durs.length - 1, t = durs[i];  // pause at the end before looping
+    const d = this.datas[i];
+    const f = d.frames ? Math.min(d.frames - 1, Math.floor(t / d.ms_per_frame)) : 0;
+    const key = i * 10000 + f;
+    if (i !== this.cur) { this.cur = i; this.onWord(i); }
+    if (key === this.frame) return;
+    this.frame = key;
+    const ctx = this.canvas.getContext("2d"), W = this.canvas.width;
+    if (!d.frames) { ctx.fillStyle = COLOR.bg; ctx.fillRect(0, 0, W, W); return; }
+    this.draw(ctx, W, f, d);
+  }
+}
+
+let wordPlayers = [], seqPlayer = null, wordDialogPlayer = null;
+
 function loop(now) {
   for (const p of players) p.tick(now);
+  for (const p of wordPlayers) p.tick(now);
+  if (seqPlayer) seqPlayer.tick(now);
+  if (wordDialogPlayer) wordDialogPlayer.tick(now);
   if (dialogPlayer) dialogPlayer.tick(now);
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
-window.addEventListener("resize", () => { players.forEach((p) => p.resize()); if (dialogPlayer) dialogPlayer.resize(); });
+window.addEventListener("resize", () => {
+  [...players, ...wordPlayers, seqPlayer, dialogPlayer, wordDialogPlayer].forEach((p) => p && p.resize());
+});
 
 // Fetch a clip's skeleton only once its card scrolls into view.
 const observer = new IntersectionObserver((entries) => {
@@ -568,6 +758,232 @@ $("dlg").addEventListener("click", (e) => { if (e.target === $("dlg")) closeMean
 $("dlg-close").addEventListener("click", closeMeaning);
 $("dlg-canvas").addEventListener("click", () => dialogPlayer && dialogPlayer.toggle());
 
+// ── word signs ──────────────────────────────────────────────────────────────
+let tab = "sent", wordSearchToken = 0, wordDlgToken = 0, lastWords = null, lastWordDlg = null, lastWStatus = null;
+
+function setWStatus(render) {
+  lastWStatus = render;
+  const st = $("wstatus");
+  st.replaceChildren();
+  if (render) for (const [text, cls] of render()) st.append(cls ? el("span", cls, text) : document.createTextNode(text));
+}
+
+function wordName(w) { return lang === "vi" && w.vi ? w.vi : w.en; }
+function wordOther(w) { return lang === "vi" ? w.en : w.vi; }
+
+async function runWords(query) {
+  query = query.trim();
+  if (!query) return;
+  const token = ++wordSearchToken;
+  updateUrl(query);
+  setWStatus(() => [[t("searching")]]);
+  let data;
+  try {
+    const res = await fetch("/api/words/search?" + new URLSearchParams({ q: query, k: 8 }));
+    if (!res.ok) throw new Error(await apiError(res));
+    data = await res.json();
+  } catch (e) {
+    if (token === wordSearchToken) setWStatus(() => [[t("search_failed", e.message), "err"]]);
+    return;
+  }
+  if (token !== wordSearchToken) return;
+  lastWords = data;
+  renderWords(data, true);
+}
+
+function renderWords(data, fresh) {
+  const n = info && info.words ? num(info.words.count) : "?";
+  setWStatus(() => data.matches.length ? [[t("w_closest", n)], [` (${data.ms} ms)`]] : [[t("w_none"), "warn"]]);
+  renderSequence(data.sequence, fresh);
+  const old = new Map(wordPlayers.map((p) => [p.clipId, p]));
+  wordPlayers = [];
+  const grid = $("wgrid");
+  grid.replaceChildren();
+  for (const m of data.matches) {
+    const card = el("div", "card" + (m.exact ? " truth" : ""));
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", t("w_card_aria", wordName(m)));
+    const meta = el("div", "meta");
+    meta.append(el("span", "", t("w_clips", m.clips)));
+    meta.append(m.exact ? el("span", "badge truth", t("w_exact")) : el("span", "", t("w_sim", m.score)));
+    const canvas = el("canvas");
+    canvas.setAttribute("aria-hidden", "true");
+    card.append(meta, canvas, el("div", "wname", wordName(m)), el("div", "wvi", wordOther(m)), el("div", "hint", t("w_hint")));
+    const open = () => openWord(m.word, m.first_clip);
+    card.addEventListener("click", open);
+    card.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+    grid.append(card);
+    const player = new Player(canvas, m.first_clip, "w");
+    const prev = !fresh && old.get(m.first_clip);
+    if (prev) { player.data = prev.data; player.t0 = prev.t0; }
+    canvas._player = player;
+    wordPlayers.push(player);
+    if (!(prev && prev.data)) observer.observe(canvas);
+  }
+}
+
+function renderSequence(seq, fresh) {
+  const box = $("wseq");
+  const keep = !fresh && seqPlayer;
+  if (!seq || !seq.some((s) => s.word !== null)) { box.replaceChildren(); seqPlayer = null; return; }
+  const wrap = el("div", "seq");
+  const canvas = keep ? seqPlayer.canvas : el("canvas");
+  canvas.title = t("click_pause");
+  const right = el("div");
+  right.append(el("h3", "", t("w_seq_title")));
+  const toks = el("div", "tokens");
+  const chips = [];
+  for (const s of seq) {
+    const chip = el("span", "tok" + (s.word === null ? " miss" : ""), s.text);
+    chip.append(el("small", "", s.word === null ? t("w_no_sign") : (lang === "vi" ? s.en : s.vi || s.en)));
+    if (s.word !== null) { chips.push(chip); chip.style.cursor = "pointer"; chip.addEventListener("click", () => openWord(s.word, s.clip)); }
+    toks.append(chip);
+  }
+  right.append(toks, el("p", "note", t("w_seq_note")));
+  right.lastChild.style.cssText = "color:var(--muted);font-size:13px";
+  wrap.append(canvas, right);
+  box.replaceChildren(wrap);
+  const mark = (i) => chips.forEach((c, j) => c.classList.toggle("on", j === i));
+  if (keep) { seqPlayer.onWord = mark; seqPlayer.cur = -1; return; }
+  seqPlayer = new SeqPlayer(canvas, seq.filter((s) => s.word !== null).map((s) => s.clip), mark);
+  canvas.addEventListener("click", () => seqPlayer && seqPlayer.toggle());
+  seqPlayer.resize();
+  seqPlayer.load();
+}
+
+async function openWord(wordId, clipId) {
+  const token = ++wordDlgToken;
+  const dlg = $("wdlg");
+  if (!dlg.open) dlg.showModal();
+  $("wdlg-cands").replaceChildren(el("li", "", t("reading")));
+  $("wdlg-acc").textContent = "";
+  let word;
+  try {
+    const res = await fetch(`/api/words/word/${wordId}`);
+    if (!res.ok) throw new Error(await apiError(res));
+    word = await res.json();
+  } catch (e) {
+    if (token === wordDlgToken) $("wdlg-cands").replaceChildren(el("li", "err", t("failed", e.message)));
+    return;
+  }
+  if (token !== wordDlgToken) return;
+  lastWordDlg = { word, clip: clipId ?? word.first_clip, rec: null };
+  renderWordDialog();
+  showWordClip(lastWordDlg.clip);
+}
+
+async function showWordClip(clipId) {
+  const token = ++wordDlgToken;
+  lastWordDlg.clip = clipId; lastWordDlg.rec = null;
+  wordDialogPlayer = new Player($("wdlg-canvas"), clipId, "w");
+  wordDialogPlayer.resize();
+  wordDialogPlayer.load();
+  renderWordDialog();
+  try {
+    const res = await fetch(`/api/words/recognize/${clipId}`);
+    if (!res.ok) throw new Error(await apiError(res));
+    const rec = await res.json();
+    if (token !== wordDlgToken) return;
+    lastWordDlg.rec = rec;
+    renderWordDialog();
+  } catch (e) {
+    if (token === wordDlgToken) $("wdlg-cands").replaceChildren(el("li", "err", t("failed", e.message)));
+  }
+}
+
+function renderWordDialog() {
+  if (!lastWordDlg) return;
+  const { word, clip, rec } = lastWordDlg;
+  $("wdlg-word").textContent = `${wordName(word)} · ${wordOther(word)}`;
+  $("wdlg-clips-label").textContent = t("w_clip_list", word.clip_ids.length);
+  const nav = $("wdlg-clips");
+  nav.replaceChildren();
+  word.clip_ids.forEach((id, i) => {
+    const b = el("button", "", String(i + 1));
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(id === clip));
+    b.addEventListener("click", () => showWordClip(id));
+    nav.append(b);
+  });
+  const list = $("wdlg-cands");
+  list.replaceChildren();
+  if (!rec) { list.append(el("li", "", t("reading"))); $("wdlg-acc").textContent = ""; return; }
+  rec.candidates.forEach((c, i) => {
+    const li = el("li", c.is_truth ? "truth" : "");
+    const text = el("span", "", wordName(c));
+    text.append(el("span", "wvi", ` · ${wordOther(c)}`));
+    if (c.is_truth) { text.append(" "); text.append(el("span", "badge truth", t("correct"))); }
+    li.append(el("span", "n", `${i + 1}`), text, el("span", "s", `${Math.round(c.p * 100)}%`));
+    list.append(li);
+  });
+  const pct = `${Math.round(word.accuracy * 100)}%`;
+  $("wdlg-acc").textContent = t("w_word_acc", pct, rec.rank);
+}
+
+$("wdlg").addEventListener("close", () => { wordDialogPlayer = null; lastWordDlg = null; wordDlgToken++; });
+$("wdlg").addEventListener("click", (e) => { if (e.target === $("wdlg")) $("wdlg").close(); });
+$("wdlg-close").addEventListener("click", () => $("wdlg").close());
+$("wdlg-canvas").addEventListener("click", () => wordDialogPlayer && wordDialogPlayer.toggle());
+$("wform").addEventListener("submit", (e) => { e.preventDefault(); runWords($("wq").value); });
+$("wrandom").addEventListener("click", () => {
+  if (!info || !info.words) return;
+  const w = info.words.all[Math.floor(Math.random() * info.words.all.length)];
+  $("wq").value = wordName(w);
+  runWords($("wq").value);
+});
+
+function renderWordExtras() {
+  const ex = $("wexamples");
+  ex.replaceChildren();
+  if (!info || !info.words) return;
+  for (const [label, q] of t("w_examples")) {
+    const b = el("button", "chip", label);
+    b.type = "button";
+    b.addEventListener("click", () => { $("wq").value = q; runWords(q); });
+    ex.append(b);
+  }
+  const w = info.words;
+  $("wall-summary").textContent = t("w_all", num(w.count));
+  const all = $("wall");
+  all.replaceChildren();
+  const sorted = [...w.all].sort((a, b) => wordName(a).localeCompare(wordName(b), lang));
+  for (const item of sorted) {
+    const b = el("button", "", wordName(item));
+    b.type = "button";
+    b.title = wordOther(item);
+    b.addEventListener("click", () => openWord(item.word));
+    all.append(b);
+  }
+  const pct = (x) => `${(x * 100).toFixed(1)}%`;
+  const about = $("wabout");
+  about.replaceChildren();
+  const m = w.metrics;
+  for (const para of t("w_about", { words: num(w.count), clips: num(w.clips), source: w.source,
+                                     top1: pct(m.top1), top5: pct(m.top5) })) about.append(el("p", "", para));
+}
+
+function setTab(next, push = true) {
+  tab = next === "words" && info && info.words ? "words" : "sent";
+  for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  $("tab-sent").hidden = tab !== "sent";
+  $("tab-words").hidden = tab !== "words";
+  $("about-box").hidden = tab !== "sent";
+  $("data-box").hidden = tab !== "sent";
+  if (tab === "words" && !lastWords) {
+    const first = $("wq").value.trim() || t("w_examples")[2][1];
+    $("wq").value = first;
+    runWords(first);
+  }
+  if (tab === "sent" && !lastSearch && info) {
+    const ex = examplesFor(lang);
+    const first = $("q").value.trim() || (ex[0] && ex[0].query);
+    if (first) { $("q").value = first; runSearch(first); }
+  }
+  if (push) updateUrl((tab === "words" ? $("wq") : $("q")).value.trim());
+}
+for (const b of document.querySelectorAll(".tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
+
 // ── controls ────────────────────────────────────────────────────────────────
 $("form").addEventListener("submit", (e) => { e.preventDefault(); runSearch($("q").value); });
 $("mode").addEventListener("change", () => runSearch($("q").value));
@@ -581,6 +997,7 @@ $("random").addEventListener("click", async () => {
 
 function updateUrl(query) {
   const params = new URLSearchParams();
+  if (tab === "words") params.set("tab", "words");
   if (query) params.set("q", query);
   if (lang !== "en") params.set("lang", lang);
   const qs = params.toString();
@@ -608,9 +1025,11 @@ function setLang(next, rerender = true) {
   renderAbout();
   if (lastSearch) renderResults(lastSearch, false); else setStatus(lastStatus);
   if (lastMeaning) renderMeaning(lastMeaning);
-  for (const p of players) p.frame = -1;
-  if (dialogPlayer) dialogPlayer.frame = -1;
-  updateUrl($("q").value.trim());
+  renderWordExtras();
+  if (lastWords) renderWords(lastWords, false); else setWStatus(lastWStatus);
+  renderWordDialog();
+  for (const p of [...players, ...wordPlayers, seqPlayer, dialogPlayer, wordDialogPlayer]) if (p) p.frame = -1;
+  updateUrl((tab === "words" ? $("wq") : $("q")).value.trim());
 }
 for (const b of document.querySelectorAll(".lang button")) b.addEventListener("click", () => setLang(b.dataset.lang));
 
@@ -675,8 +1094,15 @@ async function init() {
   if (!info.hybrid) { $("mode").value = "sign"; $("mode").disabled = true; }
   renderExamples();
   renderAbout();
+  $("tabs").hidden = !info.words;
+  renderWordExtras();
 
   const q = params.get("q");
+  if (params.get("tab") === "words" && info.words) {
+    if (q) $("wq").value = q;
+    setTab("words", false);
+    return;
+  }
   const examples = examplesFor(lang);
   const first = q || (examples[0] && examples[0].query);
   if (first) { $("q").value = first; runSearch(first); }
